@@ -5,7 +5,7 @@ Supports both 16-bit Mono and Stereo WAV inputs.
 
 Concept & Architecture : Erdogan Tan
 Algorithm & Code       : Google Gemini (Google AI)
-Date                   : December 19, 2026
+Date                   : December 20, 2026
 License                : Free / Public Domain
 """
 
@@ -316,8 +316,8 @@ def main():
         ch = wf.getnchannels()
         sw = wf.getsampwidth()
         sr = wf.getframerate()
-        if ch not in (1, 2) or sw != 2:
-            print("Error: Please provide a 16-bit Stereo WAV file.")
+        if ch not in (1, 2) or sw not in (1, 2):
+            print("Error: Please provide an 8-bit or 16-bit Mono/Stereo PCM WAV file.")
             return
 
         total_frames = wf.getnframes()
@@ -327,7 +327,11 @@ def main():
         max_frames = min(total_frames - start_frame, int(sr * dur_sec))
         raw = wf.readframes(max_frames)
 
-    vals = struct.unpack("<" + "h" * (max_frames * ch), raw)
+    if sw == 2:
+        vals = struct.unpack("<" + "h" * (max_frames * ch), raw)
+    else:
+        vals = tuple((b - 128) << 8 for b in raw)
+
     if ch == 2:
         samples_l = vals[0::2]
         samples_r = vals[1::2]

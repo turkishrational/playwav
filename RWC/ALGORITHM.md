@@ -3,7 +3,7 @@
 **Document Purpose:** Technical and algorithmic exposition of the RWC v0.2 audio codec architecture.  
 **Concept & Domain Vision:** Erdoğan Tan (Originating from the slope-change / curve-deviation hypothesis in the `playwav` project)  
 **Mathematical Formulation & Reference Implementation:** Google Gemini (Google AI)  
-**Date:** December 18, 2026  
+**Date:** December 20, 2026  
 **License:** Free / Public Domain  
 
 ---
@@ -12,7 +12,7 @@
 
 Modern perceptual and lossless audio codecs (such as MP3, Vorbis, AAC, and FLAC) rely on frequency-domain transforms (MDCT, FFT), multi-tap FIR/LPC filters, Huffman/arithmetic entropy coding, or floating-point operations. While effective on modern 32/64-bit processors with hardware multipliers and FPUs, these algorithms are computationally prohibitive for **16-bit Real Mode x86 CPUs (`8086` / `8088` / `80286`)**, pre-Pentium `80386`/`80486` systems, and low-gate-count microcontrollers or custom ASIC/FPGA pipelines.
 
-Building upon the fixed-rate `3.86×` foundation of RWC v0.1, **RWC v0.2** achieves **6.39× – 9.5× compression on stereo music (~221 kbps at 44.1 kHz)** and **10× – 16× compression on mono audio** while reducing the decoded PCM chunk footprint by 4× to **4,096 bytes (4 KB)**. The decoder strictly requires:
+Building upon the fixed-rate `3.86×` foundation of RWC v0.1, **RWC v0.2** achieves **~6.0× – 9.5× compression on 16-bit stereo music (~150–221 kbps at 44.1 kHz)** and **10× – 16× compression on mono audio**, while supporting both **16-bit** and **8-bit (`BitsPerSample = 8`)** PCM streams and reducing the decoded PCM chunk footprint to **4,096 bytes (4 KB)**. The decoder strictly requires:
 * **Zero** floating-point (FPU) instructions,
 * **Zero** hardware multiplication (`MUL` / `IMUL`) or division (`DIV` / `IDIV`) instructions,
 * **Zero** large look-up tables or dynamic memory allocations during playback.
@@ -39,13 +39,15 @@ Every mode executes in 1 to 3 basic ALU instructions (`SUB`, `SAR`, `ADD`) witho
 
 ## 3. Four-Stage Encoding & Decoding Pipeline
 
-### Stage 1: Asymmetric Mid/Side Stereo Decorrelation (4:1 Side Subsampling)
+### Stage 1: Asymmetric Mid/Side Stereo Decorrelation & Optional Static Width (`--wide`)
 Stereo channels ($L[n], R[n]$) are transformed into **Mid** (center energy) and **Side** (stereo width) components:
 
-$$M[n] = \text{clamp}_{16}\!\left(\left\lfloor \frac{L[n] + R[n] + 1}{2} \right\rfloor\right), \qquad S[n] = \text{clamp}_{16}(L[n] - R[n])$$
+$$M[n] = \text{clamp}_{16}\!\left(\left\lfloor \frac{L[n] + R[n] + 1}{2} \right\rfloor\right), \qquad S[n] = \text{clamp}_{16}\!\left(k_{\text{wide}} \cdot (L[n] - R[n])\right)$$
 
-* **Full-Rate Mid ($1,024$ samples/chunk):** Preserves exact temporal phase, vocal formants, bass punch, and high-frequency cymbal transients.
-* **4:1 Subsampled Side ($256$ samples/chunk):** Box-averaged across 4 frames during encoding and expanded back to $1,024$ samples in the decoder via cascading shift-averages:
+where $k_{\text{wide}} \in \{1.0, 1.25, 1.5, 2.0\}$ is applied via exact integer shifts (`S`, `S + (S >> 2)`, `S + (S >> 1)`, `S << 1`), widening the stereo soundstage without introducing dynamic pumping or altering center vocal balance.
+
+* **Full-Rate Mid:** Preserves exact temporal phase, vocal formants, bass punch, and high-frequency cymbal transients.
+* **4:1 Subsampled Side:** Box-averaged across 4 frames during encoding (`(S0 + S1 + S2 + S3 + 2) >> 2`) and expanded back in the decoder via cascading shift-averages:
 
 $$S_2 = (S_0 + S_4) \gg 1, \qquad S_1 = (S_0 + S_2) \gg 1, \qquad S_3 = (S_2 + S_4) \gg 1$$
 
@@ -67,36 +69,27 @@ For each 32-sample sub-block, the encoder evaluates candidate `(bmode, sm, shift
 
 $$J = \text{SSE} + \lambda \cdot \text{Bytes}$$
 
-where $\text{SSE} = \sum (S[n] - S_{\text{rec}}[n])^2$ is the closed-loop squared error and $\lambda$ scales dynamically with sub-block RMS amplitude to exploit auditory masking.
+where $\text{SSE} = \sum (S[n] - S_{\text{rec}}[n])^2$ is the closed-loop squared error and $\lambda$ scales dynamically with sub-block RMS amplitude (`max(5500, blk_energy * (85 if is_side else 34))`) to exploit auditory masking.
 
-### Stage 4: Bit-Exact Closed-Loop Synchronization
+### Stage 4: Bit-Exact Closed-Loop Synchronization & 8-Bit Output Mapping
 Both encoder and decoder update their state registers $(S[n-2], S[n-1]) \leftarrow (S[n-1], S_{\text{rec}}[n])$ identically at every sample:
 
 $$S_{\text{rec}}[n] = \text{clamp}_{16}\!\left(\hat{S}[n] + (q[n] \ll \text{shift})\right)$$
+
+When `BitsPerSample == 8`, the encoder maps unsigned 8-bit samples (`0..255`, or `16-bit -> 8-bit` rounded via `(u16 + 128) >> 8`) into the signed 16-bit internal domain via `(u8 - 128) << 8` (`min_sh = 8`), and the decoder maps reconstructed samples back to unsigned 8-bit PCM via `clamp_u8(((S_rec + 128) >> 8) + 128)`.
 
 ---
 
 ## 4. Systems & Hardware Engineering Architecture
 
-### 4.1 4 KB Page-Aligned Output Buffer (`4,096` Bytes)
-Each decoded RWC v0.2 chunk produces a strictly fixed **`4,096`-byte (4 KB)** raw PCM block (`1,024` stereo frames or `2,048` mono samples):
-* **Memory Page Alignment:** Matches the native 4 KB hardware page size of x86 Protected Mode (`386+` / `TRDOS 386`) and `x86-64`, preventing page-boundary splits.
-* **Hardware DMA Compatibility:** Aligns seamlessly with Sound Blaster 16 ISA DMA boundaries, AC'97 PCI Bus Master descriptors, and Intel HDA 128-byte/4 KB BDL page rules with **23.2 ms** latency at 44.1 kHz.
-
-### 4.2 16-Bit Unsigned Bias (`+8000h`) & 17-Bit Magnitude Protection (`rwcdec16.asm`)
-On pure 16-bit Real Mode targets (`8086`/`80286`), signed samples (`-32768..+32767`) are biased into unsigned `0..65535` space (`ADD AH, 80h`). Negative residual shifts (`-8 << 14 = -131,072`) are accumulated across a 17-bit `DX:AX` pair (`SHL AX, 1` + `RCL DX, 1`) before subtracting from `BP`, preventing premature zero-clamping on high-amplitude peaks.
+### 4.1 4 KB Page-Aligned Output Buffer & Naturally Aligned Headers
+* **Fixed 4,096-Byte Decoded Chunk:** Matches the native 4 KB hardware page size of x86 Protected Mode (`386+` / `TRDOS 386`) and `x86-64`, Sound Blaster 16 ISA DMA boundaries, and AC'97 PCI Bus Master descriptors with **23.2 ms** latency at 44.1 kHz.
+* **Naturally Aligned 8-Byte Chunk Header (`<HHHBB`):** Ensures `PayloadLen` (`+0`), `MidPayloadLen` (`+2`), and `PrevPayloadLen` (`+4`) sit on exact 16-bit word boundaries for single-cycle memory fetches on 16/32-bit x86 CPUs.
+* **Embedded `uint32` Seek Table:** For files exceeding 64 KB, a `uint32` offset table at `0x20` indexes chunks every `SeekStepChunks` (~5 seconds), enabling instant Forward/Backward (`F`/`B`) navigation.
 
 ---
 
-## 5. Empirical Verification Summary (44.1 kHz 16-Bit Stereo Benchmark)
+## 5. Empirical Verification Summary
 
-Tested on a 44.1 kHz 16-bit stereo vocal & percussion recording (`45,164.4 KB` raw PCM, `11,292` chunks):
-
-| Metric / Verification Check | Original PCM WAV | RWC v0.2 Output | Deviation / Result |
-| :--- | :--- | :--- | :--- |
-| **Compressed File Size / Ratio** | `45,164.4 KB` | **`7,071.8 KB` (`6.39×` / ~221 kbps)** | **84.3% size reduction** |
-| **5-Band EQ Distribution (`20 Hz – 22 kHz`)** | `66.0% / 20.2% / 9.8% / 3.4% / 0.6%` | **`66.0% / 20.2% / 9.8% / 3.4% / 0.6%`** | **0.0% spectral deviation** |
-| **Average RMS Volume** | `-14.46 dBFS` | **`-14.45 dBFS`** | `0.01 dB` |
-| **Crest Factor (Transient Punch)** | `14.46 dB` | **`14.45 dB`** | `0.01 dB` |
-| **Dynamic Volume Swing** | `28.57 dB` | **`28.56 dB`** | `0.01 dB` |
-| **Python vs. x86 Assembly Bit-Exactness** | `46,248,424 bytes` | `46,248,424 bytes` | **`FC: no differences encountered`** |
+* **44.1 kHz 16-Bit Stereo Benchmark (`61,392,384 B` raw PCM):** Compressed to **`8,016,232 B` (`7.66×` ratio)** in under 1 second using the portable C encoder (`wav2rwc.c`), matching the Python reference encoder and verified bit-exact across C (`rwc2wav.exe`) and x86 Assembly (`rwc2wav_asm.exe`).
+* **Real-Time Hardware & OS Verification:** Verified across MS-DOS 16-bit Real Mode (`RWCPLAY.COM` AC'97, `RWCPLAY2.COM` SB16), TRDOS 386 32-bit Protected Mode (`RWCPLAY1.PRG`, `RWCPLAY2.PRG`), and Win32 (`rwcplay.exe`).

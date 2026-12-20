@@ -1,15 +1,16 @@
 ; ****************************************************************************
 ; rwc2wav_asm.asm - Windows 32-bit Verification Tool for RWC v0.2 Decoder
+; Supports both 16-bit and 8-bit Mono/Stereo RWC v0.2 files.
 ; ----------------------------------------------------------------------------
 ; Build with NASM + MinGW GCC (32-bit):
 ;   nasm -f win32 rwc2wav_asm.asm -o rwc2wav_asm.obj
 ;   gcc -m32 rwc2wav_asm.obj -o rwc2wav_asm.exe
 ;
 ; Usage:
-;   rwc2wav_asm.exe test_v2.rwc asm_v2.wav
-;   fc /b test_v2_dec.wav asm_v2.wav
+;   rwc2wav_asm.exe test.rwc asm_out.wav
+;   fc /b c_out.wav asm_out.wav
 ; ****************************************************************************
-; 18/12/2026 - 19/12/2026 - Google AI (& Erdogan Tan)
+; 18/12/2026 - 20/12/2026 - Google AI (& Erdogan Tan)
 
 [BITS 32]
 
@@ -19,10 +20,10 @@ extern _fopen, _fread, _fwrite, _fseek, _fclose, _printf
 section .data
     mode_rb         db "rb", 0
     mode_wb         db "wb", 0
-    msg_usage       db "Usage: rwc2wav_asm <input_v2.rwc> <output.wav>", 13, 10, 0
+    msg_usage       db "Usage: rwc2wav_asm <input.rwc> <output.wav>", 13, 10, 0
     msg_err_open    db "Error: Cannot open input/output file.", 13, 10, 0
     msg_err_hdr     db "Error: Invalid RWC v0.2 file header.", 13, 10, 0
-    msg_done        db "Decoded RWC v0.2 (%u Hz, %u chunks) -> %s", 13, 10, 0
+    msg_done        db "Decoded RWC v0.2 (%u Hz, %u-bit, %u chunks) -> %s", 13, 10, 0
 
     align 4
     wav_hdr:
@@ -49,6 +50,7 @@ section .bss
     orig_data_bytes  resd 1
     written_bytes    resd 1
     rwc_src_channels resd 1
+    rwc_src_bits     resd 1
     rwc_enc_m_len    resd 1
     rwc_out_ptr      resd 1
     rwc_target_cnt   resd 1
@@ -67,9 +69,9 @@ section .bss
     rwc_s3_tmp       resd 1
 
     file_hdr_buf     resb 32
-    rwc_io_buf       resb 1216
-    pcm_out_buf      resb 8192
-    rwc_side_buf     resw 256
+    rwc_io_buf       resb 2600
+    pcm_out_buf      resb 16384
+    rwc_side_buf     resw 512
 
 section .text
 _main:
@@ -112,12 +114,25 @@ _main:
     movzx   eax, byte [file_hdr_buf + 4]
     mov     [rwc_src_channels], eax
     mov     [wav_hdr + 22], ax
+
+    movzx   edx, byte [file_hdr_buf + 5]
+    cmp     edx, 8
+    je      short .bits_ok
+    cmp     edx, 16
+    jne     .err_hdr
+.bits_ok:
+    mov     [rwc_src_bits], edx
+    mov     [wav_hdr + 34], dx
+
     movzx   ecx, word [file_hdr_buf + 6]
     mov     [sample_rate], ecx
     mov     [wav_hdr + 24], ecx
 
-    ; BlockAlign = channels * 2, ByteRate = SampleRate * BlockAlign
+    ; BlockAlign = channels * (bits / 8), ByteRate = SampleRate * BlockAlign
+    cmp     edx, 16
+    jne     short .ba_8bit
     shl     eax, 1
+.ba_8bit:
     mov     [wav_hdr + 32], ax
     imul    ecx, eax
     mov     [wav_hdr + 28], ecx
@@ -132,7 +147,6 @@ _main:
     add     eax, 36
     mov     [wav_hdr + 4], eax
 
-    ; 19/12/2026 
     ; Skip optional uint32 Seek Table at 0x20 if SeekTableEntries > 0
     movzx   eax, word [file_hdr_buf + 20]
     test    eax, eax
@@ -200,10 +214,11 @@ _main:
     mov     esi, [ebp + 12]
     push    dword [esi + 8]
     push    dword [file_hdr_buf + 12]
+    push    dword [rwc_src_bits]
     push    dword [sample_rate]
     push    msg_done
     call    _printf
-    add     esp, 16
+    add     esp, 20
     xor     eax, eax
     jmp     .exit
 
@@ -238,14 +253,12 @@ rwc_decode_win32_v2:
     cmp     eax, 8
     jb      .rwc_eof
 
-    ; 19/12/2026
-    ; Single 32-bit aligned read: 
     ; EDX = PayloadLen @ 0x00, EAX = MidPayloadLen @ 0x02
     mov     eax, [rwc_io_buf]
     movzx   edx, ax
     shr     eax, 16
     mov     [rwc_enc_m_len], eax
-    cmp     edx, 1200
+    cmp     edx, 2500
     ja      .rwc_eof
 
     push    edx
@@ -257,10 +270,14 @@ rwc_decode_win32_v2:
     add     esp, 16
     pop     edx
     cmp     eax, edx
-    jb      short .rwc_eof
+    jb      .rwc_eof
 
+    cmp     dword [rwc_src_bits], 8
+    je      .decode_8bit
+
+    ; === 16-BIT PATH ===
     cmp     dword [rwc_src_channels], 1
-    je      short .decode_mono
+    je      short .decode_mono_16
 
     mov     esi, rwc_io_buf + 8
     mov     edi, [rwc_out_ptr]
@@ -274,15 +291,86 @@ rwc_decode_win32_v2:
     call    rwc_decode_side_32
 
     mov     edi, [rwc_out_ptr]
+    mov     ecx, 256
     call    rwc_merge_side_4to1_32
-    jmp     short .ok
+    jmp     .ok
 
-.decode_mono:
-    ; Native 1:1 Mono output (2048 samples = 4096 bytes)
+.decode_mono_16:
     mov     esi, rwc_io_buf + 8
     mov     edi, [rwc_out_ptr]
     mov     dword [rwc_target_cnt], 2048
-    call    rwc_decode_side_32      ; Mode 1 writes contiguous 16-bit words!
+    call    rwc_decode_side_32
+    jmp     .ok
+
+    ; === 8-BIT PATH (Decode to temp 16-bit area at pcm_out_buf + 8192, then pack u8) ===
+.decode_8bit:
+    cmp     dword [rwc_src_channels], 1
+    je      .decode_mono_8
+
+    mov     esi, rwc_io_buf + 8
+    mov     edi, pcm_out_buf + 8192
+    mov     dword [rwc_target_cnt], 2048
+    call    rwc_decode_mid_32
+
+    mov     esi, rwc_io_buf + 8
+    add     esi, [rwc_enc_m_len]
+    mov     edi, rwc_side_buf
+    mov     dword [rwc_target_cnt], 512
+    call    rwc_decode_side_32
+
+    mov     edi, pcm_out_buf + 8192
+    mov     ecx, 512
+    call    rwc_merge_side_4to1_32
+
+    ; Convert 4096 signed 16-bit values at pcm_out_buf + 8192 -> 4096 unsigned 8-bit at [rwc_out_ptr]
+    mov     esi, pcm_out_buf + 8192
+    mov     edi, [rwc_out_ptr]
+    mov     ecx, 4096
+.pack8_s_lp:
+    movsx   eax, word [esi]
+    add     esi, 2
+    add     eax, 128
+    sar     eax, 8
+    add     eax, 128
+    cmp     eax, 255
+    jle     short .p8s_hi
+    mov     eax, 255
+.p8s_hi:
+    test    eax, eax
+    jns     short .p8s_lo
+    xor     eax, eax
+.p8s_lo:
+    stosb
+    dec     ecx
+    jnz     short .pack8_s_lp
+    jmp     short .ok
+
+.decode_mono_8:
+    mov     esi, rwc_io_buf + 8
+    mov     edi, pcm_out_buf + 8192
+    mov     dword [rwc_target_cnt], 4096
+    call    rwc_decode_side_32
+
+    mov     esi, pcm_out_buf + 8192
+    mov     edi, [rwc_out_ptr]
+    mov     ecx, 4096
+.pack8_m_lp:
+    movsx   eax, word [esi]
+    add     esi, 2
+    add     eax, 128
+    sar     eax, 8
+    add     eax, 128
+    cmp     eax, 255
+    jle     short .p8m_hi
+    mov     eax, 255
+.p8m_hi:
+    test    eax, eax
+    jns     short .p8m_lo
+    xor     eax, eax
+.p8m_lo:
+    stosb
+    dec     ecx
+    jnz     short .pack8_m_lp
 
 .ok:
     popad
@@ -293,30 +381,26 @@ rwc_decode_win32_v2:
     stc
     retn
 
-; ----------------------------------------------------------------------------
-; Macro: 32-bit Signed 4-Mode Slope Prediction & Reconstruction
-; EBP = prev2, EBX = prev1, CL = shift, EDX = signed error
-; ----------------------------------------------------------------------------
 %macro RECONSTRUCT_V2_32 0
-        shl     edx, cl                             ; edx = err_q << sh
+        shl     edx, cl
         mov     eax, [rwc_cur_sm]
         test    eax, eax
         jnz     short %%not_sm0
-        mov     eax, ebx                            ; sm 0: pred = prev1
+        mov     eax, ebx
         jmp     short %%pred_ok
 %%not_sm0:
         mov     ecx, ebx
-        sub     ecx, ebp                            ; diff = prev1 - prev2
+        sub     ecx, ebp
         cmp     eax, 2
         je      short %%sm2
         ja      short %%sm3
-        sar     ecx, 2                              ; sm 1: diff >> 2
+        sar     ecx, 2
         jmp     short %%add_p
 %%sm2:
-        sar     ecx, 1                              ; sm 2: diff >> 1
+        sar     ecx, 1
         jmp     short %%add_p
 %%sm3:
-        mov     eax, ecx                            ; sm 3: diff - (diff >> 2)
+        mov     eax, ecx
         sar     eax, 2
         sub     ecx, eax
 %%add_p:
@@ -350,10 +434,6 @@ rwc_decode_win32_v2:
 %elif %1 == 1
         mov     [edi], ax
         add     edi, 2
-%elif %1 == 2
-        mov     [edi], ax
-        mov     [edi + 2], ax
-        add     edi, 4
 %endif
 %endmacro
 
@@ -365,7 +445,7 @@ rwc_decode_win32_v2:
         EMIT_32 %1
         movsx   ebx, ax
 
-        movzx   eax, byte [esi]                     ; sb_count
+        movzx   eax, byte [esi]
         mov     [rwc_sb_left], eax
         add     esi, 2
 
@@ -389,7 +469,7 @@ rwc_decode_win32_v2:
         and     edx, 03h
         mov     [rwc_cur_sm], edx
 
-        shr     eax, 6                              ; bmode (0..3)
+        shr     eax, 6
 
         mov     edx, 32
         cmp     dword [rwc_rem_samples], 32
@@ -408,7 +488,6 @@ rwc_decode_win32_v2:
         cmp     eax, 3
         je      %%mode_4bit
 
-        ; --- Mode 0: 0-bit (sh == 15) or 1-bit (4 bytes) ---
         cmp     ecx, 15
         jne     %%mode_1bit
 %%loop_0bit:
@@ -420,8 +499,8 @@ rwc_decode_win32_v2:
         jmp     %%sb_loop
 
 %%mode_1bit:
-        mov     eax, [esi]                          ; Read 4 bytes (32 bits)
-        bswap   eax                                 ; MSB first
+        mov     eax, [esi]
+        bswap   eax
         add     esi, 4
         mov     [rwc_bit_buf], eax
 %%loop_1bit:
@@ -439,7 +518,6 @@ rwc_decode_win32_v2:
         jmp     %%sb_loop
 
 %%mode_2bit:
-        ; 8 bytes = two 32-bit words (16 samples each)
         mov     eax, [esi]
         bswap   eax
         mov     [rwc_bit_buf], eax
@@ -459,7 +537,7 @@ rwc_decode_win32_v2:
         mov     eax, edx
         shl     eax, 2
         mov     [rwc_bit_buf], eax
-        sar     edx, 30                             ; Top 2 bits sign-extended (-2..+1)
+        sar     edx, 30
         RECONSTRUCT_V2_32
         EMIT_32 %1
         inc     dword [rwc_bit_idx]
@@ -468,7 +546,6 @@ rwc_decode_win32_v2:
         jmp     %%sb_loop
 
 %%mode_3bit:
-        ; 12 bytes = 4 groups of 3 bytes (8 samples per 24-bit group)
         mov     [rwc_tmp_ptr], esi
         add     esi, 12
 %%grp3_loop:
@@ -480,7 +557,7 @@ rwc_decode_win32_v2:
         or      edx, ecx
         movzx   ecx, byte [eax + 2]
         or      edx, ecx
-        shl     edx, 8                              ; Top 24 bits of EDX
+        shl     edx, 8
         add     dword [rwc_tmp_ptr], 3
         mov     [rwc_bit_buf], edx
 
@@ -497,7 +574,7 @@ rwc_decode_win32_v2:
         mov     eax, edx
         shl     eax, 3
         mov     [rwc_bit_buf], eax
-        sar     edx, 29                             ; Top 3 bits sign-extended (-4..+3)
+        sar     edx, 29
         RECONSTRUCT_V2_32
         EMIT_32 %1
         dec     dword [rwc_grp_cnt]
@@ -505,6 +582,7 @@ rwc_decode_win32_v2:
         cmp     dword [rwc_sb_cnt], 0
         jnz     %%grp3_loop
         jmp     %%sb_loop
+
 %%mode_4bit:
         mov     [rwc_tmp_ptr], esi
         add     esi, 16
@@ -527,6 +605,7 @@ rwc_decode_win32_v2:
         dec     dword [rwc_sb_cnt]
         jnz     %%loop_4bit
         jmp     %%sb_loop
+
 %%done:
         retn
 %endmacro
@@ -535,13 +614,7 @@ rwc_decode_mid_32:
         DECODE_CHANNEL_32 0
 rwc_decode_side_32:
         DECODE_CHANNEL_32 1
-rwc_decode_mono_32:
-        DECODE_CHANNEL_32 2
 
-; ----------------------------------------------------------------------------
-; rwc_merge_side_4to1_32:
-; Interpolates 256 Side samples -> 1024 and merges (L, R) at [EDI]
-; ----------------------------------------------------------------------------
 %macro MERGE_ONE_32 1
         mov     edx, %1
         sar     edx, 1
@@ -572,31 +645,33 @@ rwc_decode_mono_32:
 
 rwc_merge_side_4to1_32:
         mov     esi, rwc_side_buf
-        mov     dword [rwc_rem_samples], 256
+        mov     dword [rwc_rem_samples], ecx
 .m4_loop:
-        movsx   ebx, word [esi]                     ; s0
+        movsx   ebx, word [esi]
         add     esi, 2
         cmp     dword [rwc_rem_samples], 1
         je      short .last_s
-        movsx   edx, word [esi]                     ; s4
+        movsx   edx, word [esi]
         jmp     short .interp
 .last_s:
         mov     edx, ebx
 .interp:
         lea     eax, [ebx + edx]
-        sar     eax, 1                              ; s2 = (s0 + s4) >> 1
+        sar     eax, 1
         mov     [rwc_s2_tmp], eax
         lea     eax, [ebx + eax]
-        sar     eax, 1                              ; s1 = (s0 + s2) >> 1
+        sar     eax, 1
         mov     [rwc_s1_tmp], eax
         mov     eax, [rwc_s2_tmp]
         lea     eax, [eax + edx]
-        sar     eax, 1                              ; s3 = (s2 + s4) >> 1
+        sar     eax, 1
         mov     [rwc_s3_tmp], eax
-        MERGE_ONE_32 ebx                            ; s0
-        MERGE_ONE_32 dword [rwc_s1_tmp]             ; s1
-        MERGE_ONE_32 dword [rwc_s2_tmp]             ; s2
-        MERGE_ONE_32 dword [rwc_s3_tmp]             ; s3
+        MERGE_ONE_32 ebx
+        MERGE_ONE_32 dword [rwc_s1_tmp]
+        MERGE_ONE_32 dword [rwc_s2_tmp]
+        MERGE_ONE_32 dword [rwc_s3_tmp]
         dec     dword [rwc_rem_samples]
         jnz     .m4_loop
         retn
+
+
