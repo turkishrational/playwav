@@ -1,5 +1,5 @@
 /*
- * rwc2wav.c - Portable Zero-Dependency RWC v0.2 Audio Decoder
+ * rwc2wav.c - Portable Zero-Dependency RWC v0.2 Decoder (16-bit & 8-bit)
  * Compatible with GCC, TinyCC (Windows / TRDOS 386), and OpenWatcom (DOS).
  *
  * Concept & Architecture : Erdogan Tan
@@ -22,6 +22,13 @@ static s16 clamp16(s32 v) {
     if (v > 32767L) return 32767;
     if (v < -32768L) return -32768;
     return (s16)v;
+}
+
+static u8 s16_to_u8(s16 v) {
+    s32 u = (((s32)v + 128L) >> 8) + 128L;
+    if (u > 255L) return 255;
+    if (u < 0L)   return 0;
+    return (u8)u;
 }
 
 static s16 reconstruct_v2(s16 prev1, s16 prev2, int sm, int sh, s32 err_q) {
@@ -107,10 +114,12 @@ static void decode_channel(const u8 *buf, int target_cnt, s16 *out) {
             u32 w = w0;
             pos += 8;
             for (i = 0; i < cnt; i++) {
+                int q2;
                 s32 err_q;
                 s16 rec;
                 if (i == 16) w = w1;
-                err_q = (s32)((s32)w >> 30);
+                q2 = (int)((w >> 30) & 0x03UL);
+                err_q = (q2 >= 2) ? (q2 - 4) : q2;
                 w <<= 2;
                 rec = reconstruct_v2(p1, p2, sm, sh, err_q);
                 out[out_idx++] = rec;
@@ -125,7 +134,8 @@ static void decode_channel(const u8 *buf, int target_cnt, s16 *out) {
                 pos += 3;
                 v24 <<= 8;
                 for (k = 0; k < n; k++) {
-                    s32 err_q = (s32)((s32)v24 >> 29);
+                    int q3 = (int)((v24 >> 29) & 0x07UL);
+                    s32 err_q = (q3 >= 4) ? (q3 - 8) : q3;
                     s16 rec = reconstruct_v2(p1, p2, sm, sh, err_q);
                     v24 <<= 3;
                     out[out_idx++] = rec;
@@ -155,10 +165,10 @@ int main(int argc, char **argv) {
     FILE *fin, *fout;
     u8 file_hdr[32], wav_hdr[44];
     u8 channels, bits;
-    u16 sample_rate, seek_entries;
+    u16 sample_rate, seek_entries, block_align;
     u32 total_chunks, orig_data_bytes, written_bytes = 0, c_idx;
-    u8 ch_hdr[8], payload[1400], pcm_out[4096];
-    s16 mid_buf[2048], side_buf[256];
+    u8 ch_hdr[8], payload[2600], pcm_out[4096];
+    s16 mid_buf[4096], side_buf[512];
 
     if (argc < 2) {
         printf("Usage: rwc2wav <input.rwc> [output.wav]\n");
@@ -195,6 +205,7 @@ int main(int argc, char **argv) {
     total_chunks    = rd_u32(file_hdr + 12);
     orig_data_bytes = rd_u32(file_hdr + 16);
     seek_entries    = rd_u16(file_hdr + 20);
+    block_align     = (u16)(channels * (bits / 8));
 
     if (seek_entries > 0) {
         fseek(fin, (long)(32UL + (u32)seek_entries * 4UL), SEEK_SET);
@@ -214,8 +225,8 @@ int main(int argc, char **argv) {
     wr_u16(wav_hdr + 20, 1);
     wr_u16(wav_hdr + 22, channels);
     wr_u32(wav_hdr + 24, sample_rate);
-    wr_u32(wav_hdr + 28, (u32)sample_rate * (u32)channels * 2UL);
-    wr_u16(wav_hdr + 32, (u16)(channels * 2));
+    wr_u32(wav_hdr + 28, (u32)sample_rate * (u32)block_align);
+    wr_u16(wav_hdr + 32, block_align);
     wr_u16(wav_hdr + 34, bits);
     memcpy(wav_hdr + 36, "data", 4);
     wr_u32(wav_hdr + 40, orig_data_bytes);
@@ -224,6 +235,7 @@ int main(int argc, char **argv) {
     for (c_idx = 0; c_idx < total_chunks; c_idx++) {
         u16 plen, mid_plen;
         u32 to_write;
+        int samples_cnt = (bits == 16) ? 2048 : 4096;
         int i;
 
         if (fread(ch_hdr, 1, 8, fin) != 8) break;
@@ -232,14 +244,20 @@ int main(int argc, char **argv) {
         if (plen > sizeof(payload) || fread(payload, 1, plen, fin) != plen) break;
 
         if (channels == 1) {
-            decode_channel(payload, 2048, mid_buf);
-            for (i = 0; i < 2048; i++) wr_u16(pcm_out + i * 2, (u16)mid_buf[i]);
+            decode_channel(payload, samples_cnt, mid_buf);
+            if (bits == 16) {
+                for (i = 0; i < 2048; i++) wr_u16(pcm_out + i * 2, (u16)mid_buf[i]);
+            } else {
+                for (i = 0; i < 4096; i++) pcm_out[i] = s16_to_u8(mid_buf[i]);
+            }
         } else {
-            decode_channel(payload, 1024, mid_buf);
-            decode_channel(payload + mid_plen, 256, side_buf);
-            for (i = 0; i < 256; i++) {
+            int frames = samples_cnt / 2;
+            int side_cnt = frames / 4;
+            decode_channel(payload, frames, mid_buf);
+            decode_channel(payload + mid_plen, side_cnt, side_buf);
+            for (i = 0; i < side_cnt; i++) {
                 s32 s0 = side_buf[i];
-                s32 s4 = (i + 1 < 256) ? side_buf[i + 1] : s0;
+                s32 s4 = (i + 1 < side_cnt) ? side_buf[i + 1] : s0;
                 s32 s2 = (s0 + s4) >> 1;
                 s32 s1 = (s0 + s2) >> 1;
                 s32 s3 = (s2 + s4) >> 1;
@@ -252,8 +270,13 @@ int main(int argc, char **argv) {
                     s32 hs = sv[k] >> 1;
                     s16 l_out = clamp16(m + hs);
                     s16 r_out = clamp16(m - hs);
-                    wr_u16(pcm_out + f * 4 + 0, (u16)l_out);
-                    wr_u16(pcm_out + f * 4 + 2, (u16)r_out);
+                    if (bits == 16) {
+                        wr_u16(pcm_out + f * 4 + 0, (u16)l_out);
+                        wr_u16(pcm_out + f * 4 + 2, (u16)r_out);
+                    } else {
+                        pcm_out[f * 2 + 0] = s16_to_u8(l_out);
+                        pcm_out[f * 2 + 1] = s16_to_u8(r_out);
+                    }
                 }
             }
         }
@@ -268,6 +291,7 @@ int main(int argc, char **argv) {
 
     fclose(fout);
     fclose(fin);
-    printf("Decoded : %s -> %s (%lu bytes)\n", rwc_path, wav_path, (unsigned long)written_bytes);
+    printf("Decoded : %s -> %s (%lu bytes, %u-bit)\n",
+           rwc_path, wav_path, (unsigned long)written_bytes, bits);
     return 0;
 }

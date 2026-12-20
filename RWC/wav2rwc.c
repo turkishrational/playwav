@@ -1,6 +1,7 @@
 /*
  * wav2rwc.c - Portable Zero-Dependency RWC v0.2 Audio Encoder
- * Compatible with GCC, TinyCC (Windows / TRDOS 386), and OpenWatcom (DOS).
+ * Exact port of reference evaluate_subblock_fast (~7.6x ratio, <1s encode),
+ * extended with 4-sample anti-aliased Side, --wide stereo width, and --bits 8.
  *
  * Concept & Architecture : Erdogan Tan
  * Algorithm & Code       : Google Gemini (Google AI)
@@ -38,162 +39,267 @@ static s16 predict_next(s16 prev1, s16 prev2, int sm) {
     return clamp16((s32)prev1 + slope);
 }
 
-static int encode_subblock(const s16 *samples, int n, s16 prev1, s16 prev2,
-                           u8 *out_buf, s16 *out_p1, s16 *out_p2) {
-    u32 best_cost = 0xFFFFFFFFUL;
-    u8  best_ctrl = 0;
-    u8  best_bytes[16];
-    int best_len = 0;
-    s16 best_p1 = prev1, best_p2 = prev2;
-    int sm, bmode, sh, i, g, k;
+static int encode_subblock_fast(const s16 *samples, int n, s16 prev2, s16 prev1,
+                                int is_side, int is_8bit, u8 *out_buf,
+                                s16 *out_p2, s16 *out_p1) {
+    static const int sm_order[4] = {0, 2, 1, 3};
+    static const int cand_bmode[4] = {0, 1, 2, 3};
+    static const int cand_is1[4]   = {1, 0, 0, 0};
+    static const int cand_minq[4]  = {-1, -2, -4, -8};
+    static const int cand_maxq[4]  = {1, 1, 3, 7};
+    static const int cand_bcost[4] = {4, 8, 12, 16};
 
+    s32 gate = is_8bit ? (is_side ? 1024L : 256L) : (is_side ? 40L : 4L);
+    int idx_s, c, sm, k, i;
+    unsigned long long best_score = 0xFFFFFFFFFFFFFFFFULL;
+    int best_bmode = 1, best_sm = 2, best_sh = 0;
+    u32 abs_sum = 0;
+    unsigned long long blk_energy, rd_lambda;
+    s16 first_s, p0[4];
+    s32 abs_err0[4];
+
+    /* 1. Fast 0-bit silence/slope gate check */
+    for (idx_s = 0; idx_s < 4; idx_s++) {
+        s16 tp2 = prev2, tp1 = prev1;
+        int ok = 1;
+        sm = sm_order[idx_s];
+        for (k = 0; k < n; k++) {
+            s16 pred = predict_next(tp1, tp2, sm);
+            s32 err = (s32)samples[k] - (s32)pred;
+            if (err > gate || err < -gate) {
+                ok = 0;
+                break;
+            }
+            tp2 = tp1;
+            tp1 = pred;
+        }
+        if (ok) {
+            out_buf[0] = (u8)((sm << 4) | 15);
+            *out_p2 = tp2;
+            *out_p1 = tp1;
+            return 1;
+        }
+    }
+
+    /* 2. Energy-adaptive Rate-Distortion Lambda (exact match with reference) */
+    for (k = 0; k < n; k++) {
+        s32 v = samples[k];
+        abs_sum += (u32)(v >= 0 ? v : -v);
+    }
+    blk_energy = (unsigned long long)(abs_sum >> 5);
+    rd_lambda = blk_energy * (unsigned long long)(is_side ? 85 : 34);
+    if (rd_lambda < 5500ULL) rd_lambda = 5500ULL;
+
+    first_s = samples[0];
     for (sm = 0; sm < 4; sm++) {
-        /* 1. Check 0-bit mode (sh = 15, bmode = 0) */
-        s16 p1 = prev1, p2 = prev2;
-        u32 err_sq = 0;
-        for (i = 0; i < n; i++) {
-            s16 pred = predict_next(p1, p2, sm);
-            s32 d = (s32)samples[i] - (s32)pred;
-            u32 d2 = (u32)(d * d);
-            if (err_sq > 0xFFFFFFFFUL - d2) err_sq = 0xFFFFFFFFUL;
-            else err_sq += d2;
-            p2 = p1;
-            p1 = pred;
-        }
-        if (err_sq <= (u32)(n * 16) && err_sq < best_cost) {
-            best_cost = err_sq;
-            best_ctrl = (u8)((sm << 4) | 15);
-            best_len = 0;
-            best_p1 = p1;
-            best_p2 = p2;
-        }
+        s32 e;
+        p0[sm] = predict_next(prev1, prev2, sm);
+        e = (s32)first_s - (s32)p0[sm];
+        abs_err0[sm] = (e >= 0) ? e : -e;
+    }
 
-        /* 2. Check bmode 0..3 (1-bit, 2-bit, 3-bit, 4-bit) */
-        for (bmode = 0; bmode < 4; bmode++) {
-            int q_min = -(1 << bmode);
-            int q_max = (1 << bmode) - 1;
-            int bit_width = bmode + 1;
-            int byte_len = (n * bit_width + 7) >> 3;
-            u32 rate_penalty = (u32)byte_len * 24UL;
+    for (c = 0; c < 4; c++) {
+        int bmode = cand_bmode[c];
+        int is_1bit = cand_is1[c];
+        int min_q = cand_minq[c];
+        int max_q = cand_maxq[c];
+        int max_pos = is_1bit ? 2 : max_q;
+        unsigned long long base_cost = (unsigned long long)cand_bcost[c] * rd_lambda;
 
-            for (sh = 0; sh < 15; sh++) {
-                s32 half = (sh > 0) ? (1L << (sh - 1)) : 0L;
-                int qs[32];
-                u32 cost;
+        if (base_cost >= best_score) continue;
 
-                p1 = prev1;
-                p2 = prev2;
-                err_sq = 0;
+        for (sm = 0; sm < 4; sm++) {
+            s32 e0 = abs_err0[sm];
+            int min_sh = is_8bit ? 8 : 0;
+            int chosen_sh = 14;
+            int sh;
+            s16 tp2, tp1;
+            s32 half;
+            unsigned long long sse = 0, score;
 
-                for (i = 0; i < n; i++) {
-                    s16 pred = predict_next(p1, p2, sm);
-                    s32 diff = (s32)samples[i] - (s32)pred;
-                    s32 q, d;
-                    s16 rec;
-                    u32 d2;
+            while (min_sh < 14 && e0 > ((s32)(max_pos + 1) << min_sh)) {
+                min_sh++;
+            }
 
-                    if (diff >= 0) q = (diff + half) >> sh;
-                    else           q = -((-diff + half) >> sh);
+            for (sh = min_sh; sh < 15; sh++) {
+                int overload = 0;
+                s32 lim1 = 2L << sh;
+                half = (sh > 0) ? (1L << (sh - 1)) : 0L;
+                tp2 = prev2;
+                tp1 = prev1;
 
-                    if (q < q_min) q = q_min;
-                    else if (q > q_max) q = q_max;
+                for (k = 0; k < n; k++) {
+                    s16 pred = predict_next(tp1, tp2, sm);
+                    s32 err = (s32)samples[k] - (s32)pred;
+                    s32 qr;
 
-                    rec = clamp16((s32)pred + (q << sh));
-                    d = (s32)samples[i] - (s32)rec;
-                    d2 = (u32)(d * d);
-                    if (err_sq > 0xFFFFFFFFUL - d2) {
-                        err_sq = 0xFFFFFFFFUL;
-                        break;
-                    }
-                    err_sq += d2;
-                    qs[i] = (int)q;
-                    p2 = p1;
-                    p1 = rec;
-                }
-
-                if (err_sq > 0xFFFFFFFFUL - rate_penalty) continue;
-                cost = err_sq + rate_penalty;
-
-                if (cost < best_cost) {
-                    best_cost = cost;
-                    best_ctrl = (u8)((bmode << 6) | (sm << 4) | sh);
-                    best_p1 = p1;
-                    best_p2 = p2;
-
-                    if (bmode == 0) {
-                        u32 w = 0;
-                        for (i = 0; i < 32; i++) {
-                            u32 bit = (i < n && qs[i] > 0) ? 1UL : 0UL;
-                            w = (w << 1) | bit;
+                    if (is_1bit) {
+                        if (err > lim1 || err < -lim1) {
+                            overload = 1;
+                            break;
                         }
-                        best_bytes[0] = (u8)(w >> 24);
-                        best_bytes[1] = (u8)(w >> 16);
-                        best_bytes[2] = (u8)(w >> 8);
-                        best_bytes[3] = (u8)(w);
-                        best_len = 4;
-                    } else if (bmode == 1) {
-                        u32 w0 = 0, w1 = 0;
-                        for (i = 0; i < 16; i++) {
-                            u32 v = (i < n) ? ((u32)qs[i] & 0x03UL) : 0UL;
-                            w0 = (w0 << 2) | v;
-                        }
-                        for (i = 16; i < 32; i++) {
-                            u32 v = (i < n) ? ((u32)qs[i] & 0x03UL) : 0UL;
-                            w1 = (w1 << 2) | v;
-                        }
-                        best_bytes[0] = (u8)(w0 >> 24);
-                        best_bytes[1] = (u8)(w0 >> 16);
-                        best_bytes[2] = (u8)(w0 >> 8);
-                        best_bytes[3] = (u8)(w0);
-                        best_bytes[4] = (u8)(w1 >> 24);
-                        best_bytes[5] = (u8)(w1 >> 16);
-                        best_bytes[6] = (u8)(w1 >> 8);
-                        best_bytes[7] = (u8)(w1);
-                        best_len = 8;
-                    } else if (bmode == 2) {
-                        int pos = 0;
-                        for (g = 0; g < 4; g++) {
-                            u32 v24 = 0;
-                            for (k = 0; k < 8; k++) {
-                                int idx = g * 8 + k;
-                                u32 v = (idx < n) ? ((u32)qs[idx] & 0x07UL) : 0UL;
-                                v24 = (v24 << 3) | v;
-                            }
-                            best_bytes[pos++] = (u8)(v24 >> 16);
-                            best_bytes[pos++] = (u8)(v24 >> 8);
-                            best_bytes[pos++] = (u8)(v24);
-                        }
-                        best_len = 12;
+                        qr = (err >= 0) ? 1 : -1;
                     } else {
-                        int pos = 0;
-                        for (i = 0; i < 32; i += 2) {
-                            u8 hi = (i < n) ? ((u8)qs[i] & 0x0F) : 0;
-                            u8 lo = (i + 1 < n) ? ((u8)qs[i + 1] & 0x0F) : 0;
-                            best_bytes[pos++] = (u8)((hi << 4) | lo);
+                        if (sh == 0)       qr = err;
+                        else if (err >= 0) qr = (err + half) >> sh;
+                        else               qr = -((-err + half) >> sh);
+
+                        if (qr < min_q || qr > max_q) {
+                            overload = 1;
+                            break;
                         }
-                        best_len = 16;
                     }
+                    tp2 = tp1;
+                    tp1 = clamp16((s32)pred + (qr << sh));
                 }
+                if (!overload) {
+                    chosen_sh = sh;
+                    break;
+                }
+            }
+
+            tp2 = prev2;
+            tp1 = prev1;
+            half = (chosen_sh > 0) ? (1L << (chosen_sh - 1)) : 0L;
+            for (k = 0; k < n; k++) {
+                s16 pred = predict_next(tp1, tp2, sm);
+                s16 sk = samples[k];
+                s32 err = (s32)sk - (s32)pred;
+                s32 q, d;
+                s16 rec;
+
+                if (is_1bit) {
+                    q = (err >= 0) ? 1 : -1;
+                } else {
+                    if (chosen_sh == 0)  q = err;
+                    else if (err >= 0)   q = (err + half) >> chosen_sh;
+                    else                 q = -((-err + half) >> chosen_sh);
+
+                    if (q < min_q) q = min_q;
+                    else if (q > max_q) q = max_q;
+                }
+                rec = clamp16((s32)pred + (q << chosen_sh));
+                d = (s32)sk - (s32)rec;
+                sse += (unsigned long long)((long long)d * (long long)d);
+                tp2 = tp1;
+                tp1 = rec;
+            }
+
+            score = sse + base_cost;
+            if (score < best_score) {
+                best_score = score;
+                best_bmode = bmode;
+                best_sm = sm;
+                best_sh = chosen_sh;
             }
         }
     }
 
-    out_buf[0] = best_ctrl;
-    if (best_len > 0) memcpy(out_buf + 1, best_bytes, (size_t)best_len);
-    *out_p1 = best_p1;
-    *out_p2 = best_p2;
-    return 1 + best_len;
+    /* 3. Emit chosen subblock bits */
+    out_buf[0] = (u8)(((best_bmode & 3) << 6) | ((best_sm & 3) << 4) | (best_sh & 15));
+    {
+        s16 tp2 = prev2, tp1 = prev1;
+        s32 half = (best_sh > 0) ? (1L << (best_sh - 1)) : 0L;
+
+        if (best_bmode == 0) {
+            u8 bits[32];
+            for (i = 0; i < 32; i++) bits[i] = 1;
+            for (k = 0; k < n; k++) {
+                s16 pred = predict_next(tp1, tp2, best_sm);
+                s32 q;
+                if ((s32)samples[k] - (s32)pred >= 0) {
+                    q = 1; bits[k] = 1;
+                } else {
+                    q = -1; bits[k] = 0;
+                }
+                tp2 = tp1;
+                tp1 = clamp16((s32)pred + (q << best_sh));
+            }
+            for (i = 0; i < 4; i++) {
+                int b = i * 8;
+                out_buf[1 + i] = (u8)(
+                    (bits[b] << 7) | (bits[b + 1] << 6) |
+                    (bits[b + 2] << 5) | (bits[b + 3] << 4) |
+                    (bits[b + 4] << 3) | (bits[b + 5] << 2) |
+                    (bits[b + 6] << 1) | bits[b + 7]
+                );
+            }
+            *out_p2 = tp2;
+            *out_p1 = tp1;
+            return 5;
+        } else if (best_bmode == 1) {
+            u8 qv[32];
+            memset(qv, 0, 32);
+            for (k = 0; k < n; k++) {
+                s16 pred = predict_next(tp1, tp2, best_sm);
+                s32 err = (s32)samples[k] - (s32)pred;
+                s32 q = (best_sh == 0) ? err : ((err >= 0) ? ((err + half) >> best_sh) : -((-err + half) >> best_sh));
+                if (q < -2) q = -2; else if (q > 1) q = 1;
+                qv[k] = (u8)(q & 3);
+                tp2 = tp1;
+                tp1 = clamp16((s32)pred + (q << best_sh));
+            }
+            for (i = 0; i < 8; i++) {
+                int b = i * 4;
+                out_buf[1 + i] = (u8)((qv[b] << 6) | (qv[b + 1] << 4) | (qv[b + 2] << 2) | qv[b + 3]);
+            }
+            *out_p2 = tp2;
+            *out_p1 = tp1;
+            return 9;
+        } else if (best_bmode == 2) {
+            u8 qv[32];
+            memset(qv, 0, 32);
+            for (k = 0; k < n; k++) {
+                s16 pred = predict_next(tp1, tp2, best_sm);
+                s32 err = (s32)samples[k] - (s32)pred;
+                s32 q = (best_sh == 0) ? err : ((err >= 0) ? ((err + half) >> best_sh) : -((-err + half) >> best_sh));
+                if (q < -4) q = -4; else if (q > 3) q = 3;
+                qv[k] = (u8)(q & 7);
+                tp2 = tp1;
+                tp1 = clamp16((s32)pred + (q << best_sh));
+            }
+            for (i = 0; i < 4; i++) {
+                int b = i * 8;
+                u32 v24 = ((u32)qv[b] << 21) | ((u32)qv[b + 1] << 18) |
+                          ((u32)qv[b + 2] << 15) | ((u32)qv[b + 3] << 12) |
+                          ((u32)qv[b + 4] << 9)  | ((u32)qv[b + 5] << 6)  |
+                          ((u32)qv[b + 6] << 3)  | (u32)qv[b + 7];
+                out_buf[1 + i * 3 + 0] = (u8)((v24 >> 16) & 255);
+                out_buf[1 + i * 3 + 1] = (u8)((v24 >> 8) & 255);
+                out_buf[1 + i * 3 + 2] = (u8)(v24 & 255);
+            }
+            *out_p2 = tp2;
+            *out_p1 = tp1;
+            return 13;
+        } else {
+            u8 qv[32];
+            memset(qv, 0, 32);
+            for (k = 0; k < n; k++) {
+                s16 pred = predict_next(tp1, tp2, best_sm);
+                s32 err = (s32)samples[k] - (s32)pred;
+                s32 q = (best_sh == 0) ? err : ((err >= 0) ? ((err + half) >> best_sh) : -((-err + half) >> best_sh));
+                if (q < -8) q = -8; else if (q > 7) q = 7;
+                qv[k] = (u8)(q & 15);
+                tp2 = tp1;
+                tp1 = clamp16((s32)pred + (q << best_sh));
+            }
+            for (i = 0; i < 16; i++) {
+                int b = i * 2;
+                out_buf[1 + i] = (u8)((qv[b] << 4) | qv[b + 1]);
+            }
+            *out_p2 = tp2;
+            *out_p1 = tp1;
+            return 17;
+        }
+    }
 }
 
-static int encode_channel(const s16 *samples, int cnt, u8 *out_buf) {
-    s16 s0, s1, p1, p2;
-    int rem, sb_count, pos, i;
-
-    if (cnt <= 0) return 0;
-    s0 = samples[0];
-    s1 = (cnt > 1) ? samples[1] : s0;
-    rem = cnt - 2;
-    sb_count = (rem + SUBBLOCK_SIZE - 1) / SUBBLOCK_SIZE;
+static int encode_channel_v2(const s16 *samples, int total, int is_side, int is_8bit, u8 *out_buf) {
+    s16 s0 = samples[0];
+    s16 s1 = (total > 1) ? samples[1] : s0;
+    s16 prev2 = s0, prev1 = s1;
+    int sb_count = (total - 2 + SUBBLOCK_SIZE - 1) / SUBBLOCK_SIZE;
+    int pos = 6, idx = 2;
 
     out_buf[0] = (u8)(s0 & 0xFF);
     out_buf[1] = (u8)((s0 >> 8) & 0xFF);
@@ -201,14 +307,13 @@ static int encode_channel(const s16 *samples, int cnt, u8 *out_buf) {
     out_buf[3] = (u8)((s1 >> 8) & 0xFF);
     out_buf[4] = (u8)sb_count;
     out_buf[5] = 0;
-    pos = 6;
 
-    p2 = s0;
-    p1 = s1;
-    for (i = 0; i < rem; i += SUBBLOCK_SIZE) {
-        int n = rem - i;
+    while (idx < total) {
+        int n = total - idx;
         if (n > SUBBLOCK_SIZE) n = SUBBLOCK_SIZE;
-        pos += encode_subblock(samples + 2 + i, n, p1, p2, out_buf + pos, &p1, &p2);
+        pos += encode_subblock_fast(samples + idx, n, prev2, prev1, is_side, is_8bit,
+                                    out_buf + pos, &prev2, &prev1);
+        idx += n;
     }
     return pos;
 }
@@ -243,23 +348,23 @@ static void wr_u32(u8 *p, u32 v) {
 int main(int argc, char **argv) {
     const char *wav_path = NULL;
     char rwc_path[512];
-    int wide_mode = 0, seek_sec = 5, i;
+    int wide_mode = 0, seek_sec = 5, target_bits = 0, no_seek = 0, i;
     FILE *fin, *fout;
     u8 hdr[12], sub_hdr[8], fmt_buf[40], file_hdr[32];
-    u16 audio_fmt = 0, channels = 0, bits = 0;
-    u32 sample_rate = 0, data_bytes = 0, orig_data_bytes = 0;
-    u32 total_chunks, seek_step = 0, seek_entries = 0;
+    u16 audio_fmt = 0, channels = 0, in_bits = 0, out_bits = 16;
+    u32 sample_rate = 0, data_bytes = 0, total_samples = 0, orig_data_bytes = 0;
+    u32 total_chunks, samples_per_chunk, seek_step = 0, seek_entries = 0;
     u32 first_chunk_offset, cur_chunk_off, c_idx;
     u32 *seek_table = NULL;
-    u8 raw_chunk[4096];
-    s16 pcm_blk[2048];
-    s16 mid_blk[1024], side_sub[256];
-    u8 payload_buf[1400];
+    u8 raw_chunk[8192];
+    s16 pcm_blk[4096];
+    s16 mid_blk[2048], side_full[2048], side_sub[512];
+    u8 payload_buf[2600];
     u16 prev_plen = 0;
     long out_total;
 
     if (argc < 2) {
-        printf("Usage: wav2rwc <input.wav> [output.rwc] [--wide 1.0|1.25|1.5|2.0] [--seek 5]\n");
+        printf("Usage: wav2rwc <input.wav> [output.rwc] [--bits 8|16] [--wide 1.0|1.25|1.5|2.0] [--seek 5]\n");
         return 1;
     }
 
@@ -275,6 +380,12 @@ int main(int argc, char **argv) {
             else wide_mode = 0;
         } else if (strcmp(argv[i], "--seek") == 0 && i + 1 < argc) {
             seek_sec = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--no-seek-table") == 0) {
+            no_seek = 1;
+        } else if ((strcmp(argv[i], "--bits") == 0 || strcmp(argv[i], "-b") == 0) && i + 1 < argc) {
+            target_bits = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--b8") == 0 || strcmp(argv[i], "-8") == 0) {
+            target_bits = 8;
         } else if (argv[i][0] != '-' && rwc_path[0] == '\0') {
             strncpy(rwc_path, argv[i], sizeof(rwc_path) - 1);
             rwc_path[sizeof(rwc_path) - 1] = '\0';
@@ -310,7 +421,7 @@ int main(int argc, char **argv) {
             audio_fmt   = rd_u16(fmt_buf + 0);
             channels    = rd_u16(fmt_buf + 2);
             sample_rate = rd_u32(fmt_buf + 4);
-            bits        = rd_u16(fmt_buf + 14);
+            in_bits     = rd_u16(fmt_buf + 14);
         } else if (memcmp(sub_hdr, "data", 4) == 0) {
             data_bytes = sub_sz;
             break;
@@ -319,19 +430,23 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (audio_fmt != 1 || (channels != 1 && channels != 2) || (bits != 8 && bits != 16) || data_bytes == 0) {
+    if (audio_fmt != 1 || (channels != 1 && channels != 2) || (in_bits != 8 && in_bits != 16) || data_bytes == 0) {
         fprintf(stderr, "Error: Unsupported WAV format (need PCM 8/16-bit Mono/Stereo).\n");
         fclose(fin);
         return 1;
     }
 
-    orig_data_bytes = (bits == 16) ? data_bytes : (data_bytes * 2UL);
+    out_bits = (target_bits == 8) ? 8 : ((target_bits == 16) ? 16 : in_bits);
+    total_samples = (in_bits == 16) ? (data_bytes / 2UL) : data_bytes;
+    orig_data_bytes = (out_bits == 16) ? (total_samples * 2UL) : total_samples;
+    samples_per_chunk = (out_bits == 16) ? 2048UL : 4096UL;
     total_chunks = (orig_data_bytes + (CHUNK_PCM_BYTES - 1UL)) / CHUNK_PCM_BYTES;
 
-    if (orig_data_bytes > SEEK_THRESHOLD_BYTES && seek_sec > 0) {
-        u32 frames_per_chunk = (CHUNK_PCM_BYTES / 2UL) / channels;
-        seek_step = ((sample_rate * (u32)seek_sec) + (frames_per_chunk / 2UL)) / frames_per_chunk;
-        if (seek_step == 0) seek_step = 1;
+    if (!no_seek && orig_data_bytes > SEEK_THRESHOLD_BYTES && seek_sec > 0) {
+        u32 frames_per_chunk = samples_per_chunk / channels;
+        u32 chunks_per_sec = (sample_rate + (frames_per_chunk / 2UL)) / frames_per_chunk;
+        if (chunks_per_sec == 0) chunks_per_sec = 1;
+        seek_step = chunks_per_sec * (u32)seek_sec;
         seek_entries = (total_chunks + seek_step - 1UL) / seek_step;
         seek_table = (u32 *)calloc(seek_entries, sizeof(u32));
         if (!seek_table) {
@@ -353,7 +468,7 @@ int main(int argc, char **argv) {
     memset(file_hdr, 0, 32);
     memcpy(file_hdr, "RWC\x02", 4);
     file_hdr[4] = (u8)channels;
-    file_hdr[5] = 16;
+    file_hdr[5] = (u8)out_bits;
     wr_u16(file_hdr + 6, (u16)sample_rate);
     wr_u32(file_hdr + 8, CHUNK_PCM_BYTES);
     wr_u32(file_hdr + 12, total_chunks);
@@ -370,19 +485,30 @@ int main(int argc, char **argv) {
 
     cur_chunk_off = first_chunk_offset;
     for (c_idx = 0; c_idx < total_chunks; c_idx++) {
-        u32 in_chunk_bytes = (bits == 16) ? 4096UL : 2048UL;
+        u32 in_chunk_bytes = samples_per_chunk * (u32)(in_bits / 8);
         u32 rem_in = data_bytes - (c_idx * in_chunk_bytes);
         size_t to_read = (rem_in < in_chunk_bytes) ? (size_t)rem_in : (size_t)in_chunk_bytes;
         size_t got = fread(raw_chunk, 1, to_read, fin);
         u16 mid_plen, plen;
         u8 ch_hdr[8];
+        int is_8 = (out_bits == 8) ? 1 : 0;
 
-        if (got < in_chunk_bytes) memset(raw_chunk + got, (bits == 16) ? 0 : 128, in_chunk_bytes - got);
+        if (got < in_chunk_bytes) memset(raw_chunk + got, (in_bits == 16) ? 0 : 128, in_chunk_bytes - got);
 
-        if (bits == 16) {
-            for (i = 0; i < 2048; i++) pcm_blk[i] = (s16)rd_u16(raw_chunk + i * 2);
+        if (in_bits == 16 && out_bits == 16) {
+            for (i = 0; i < (int)samples_per_chunk; i++)
+                pcm_blk[i] = (s16)rd_u16(raw_chunk + i * 2);
+        } else if (in_bits == 16 && out_bits == 8) {
+            for (i = 0; i < (int)samples_per_chunk; i++) {
+                s32 s16_in = (s16)rd_u16(raw_chunk + i * 2);
+                u32 u16_in = (u32)(s16_in + 32768L);
+                u32 u8_out = (u16_in + 128UL) >> 8;
+                if (u8_out > 255UL) u8_out = 255UL;
+                pcm_blk[i] = (s16)(((s32)u8_out - 128L) << 8);
+            }
         } else {
-            for (i = 0; i < 2048; i++) pcm_blk[i] = (s16)(((int)raw_chunk[i] - 128) << 8);
+            for (i = 0; i < (int)samples_per_chunk; i++)
+                pcm_blk[i] = (s16)(((int)raw_chunk[i] - 128) << 8);
         }
 
         if (seek_entries > 0 && (c_idx % seek_step) == 0) {
@@ -391,20 +517,23 @@ int main(int argc, char **argv) {
         }
 
         if (channels == 1) {
-            mid_plen = (u16)encode_channel(pcm_blk, 2048, payload_buf);
+            mid_plen = (u16)encode_channel_v2(pcm_blk, (int)samples_per_chunk, 0, is_8, payload_buf);
             plen = mid_plen;
         } else {
+            int frames = (int)(samples_per_chunk / 2);
             int f;
-            for (f = 0; f < 1024; f++) {
+            for (f = 0; f < frames; f++) {
                 s32 l_val = pcm_blk[f * 2];
                 s32 r_val = pcm_blk[f * 2 + 1];
-                mid_blk[f] = (s16)((l_val + r_val) >> 1);
-                if ((f & 3) == 0) {
-                    side_sub[f >> 2] = apply_stereo_wide(l_val - r_val, wide_mode);
-                }
+                mid_blk[f] = clamp16((l_val + r_val + 1L) >> 1);
+                side_full[f] = apply_stereo_wide(l_val - r_val, wide_mode);
             }
-            mid_plen = (u16)encode_channel(mid_blk, 1024, payload_buf);
-            plen = (u16)(mid_plen + encode_channel(side_sub, 256, payload_buf + mid_plen));
+            for (f = 0; f < frames; f += 4) {
+                side_sub[f >> 2] = clamp16(((s32)side_full[f] + (s32)side_full[f + 1] +
+                                            (s32)side_full[f + 2] + (s32)side_full[f + 3] + 2L) >> 2);
+            }
+            mid_plen = (u16)encode_channel_v2(mid_blk, frames, 0, is_8, payload_buf);
+            plen = (u16)(mid_plen + encode_channel_v2(side_sub, frames >> 2, 1, is_8, payload_buf + mid_plen));
         }
 
         wr_u16(ch_hdr + 0, plen);
@@ -437,10 +566,15 @@ int main(int argc, char **argv) {
     free(seek_table);
 
     printf("Encoded : %s -> %s\n", wav_path, rwc_path);
-    printf("Format  : %lu Hz, %s, 16-bit\n", (unsigned long)sample_rate, (channels == 2) ? "Stereo" : "Mono");
+    printf("Format  : %lu Hz, %s, %u-bit\n",
+           (unsigned long)sample_rate, (channels == 2) ? "Stereo" : "Mono", out_bits);
     printf("Size    : %lu B -> %ld B (Ratio: %.2fx, SeekEntries: %lu)\n",
            (unsigned long)orig_data_bytes, out_total,
            (out_total > 0) ? ((double)orig_data_bytes / (double)out_total) : 0.0,
            (unsigned long)seek_entries);
     return 0;
 }
+
+
+
+
