@@ -7,12 +7,34 @@
 ;
 ; Concept & Architecture : Erdogan Tan
 ; Algorithm & Code       : Google Gemini (Google AI)
-; Date                   : December 18, 2026
+; Date                   : December 19, 2026
 ; License                : Free / Public Domain
 ; ****************************************************************************
 
+; 19/12/2026 
+
 getRWCParameters:
         mov     byte [is_rwc], 1
+
+        ; SeekTableEntries @ 0x14 (u16), SeekStepChunks @ 0x16 (u16)
+        ; WAVE_AudioFormat (+20) yazilmadan ONCE okunmalidir!
+        movzx   eax, word [WAVFILEHEADERbuff + 20]
+        mov     [rwc_seek_entries], ax
+        mov     dx, [WAVFILEHEADERbuff + 22]
+        mov     [rwc_seek_step], dx
+
+        ; FirstChunkOffset = 32 + (SeekTableEntries * 4)
+        shl     eax, 2
+        add     eax, 32
+        mov     [rwc_first_chunk_off], eax
+
+        mov     dx, ax
+        shr     eax, 16
+        mov     cx, ax
+        mov     bx, [filehandle]
+        mov     ax, 4200h
+        int     21h
+
         mov     word [WAVE_AudioFormat], 1
 
         xor     ax, ax
@@ -31,12 +53,6 @@ getRWCParameters:
         shl     eax, 1
 .set_orig:
         mov     [DATA_SubchunkSize], eax
-
-        mov     bx, [filehandle]
-        xor     cx, cx
-        mov     dx, 32
-        mov     ax, 4200h
-        int     21h
         clc
         retn
 
@@ -44,7 +60,7 @@ rwc_decode_to_es_di:
         pushad
         mov     [rwc_out_off], di
 
-        ; 1. Read 8-byte RWC Chunk Header
+        ; 1. Read 8-byte aligned RWC Chunk Header
         mov     bx, [filehandle]
         mov     dx, rwc_io_buf
         mov     cx, 8
@@ -54,9 +70,13 @@ rwc_decode_to_es_di:
         cmp     ax, 8
         jb      short .rwc_eof
 
-        mov     cx, [rwc_io_buf]
-        mov     ax, [rwc_io_buf + 3]
+        ; Single 32-bit read: low word = PayloadLen @ 0x00, high word = MidPayloadLen @ 0x02
+        mov     eax, [rwc_io_buf]
+        mov     cx, ax
+        shr     eax, 16
         mov     [rwc_enc_m_len], ax
+        mov     ax, [rwc_io_buf + 4]
+        mov     [rwc_prev_plen], ax
 
         cmp     cx, 1200
         ja      short .rwc_eof
@@ -85,16 +105,19 @@ rwc_decode_to_es_di:
         mov     word [rwc_target_cnt], 256
         call    rwc_decode_side_ds32
 
-        ; 5A. Merge Side 4:1 -> ES:[rwc_out_off]
+        ; 5A. Merge Side 4:1 -> ES:[rwc_out_off] (4096 bytes written)
         mov     di, [rwc_out_off]
         call    rwc_merge_side_es32
+        mov     word [rwc_last_pcm_bytes], 4096
         jmp     short .rwc_ok
 
 .decode_mono:
+        ; Mono: 2048 samples duplicated to Stereo L+R = 8192 bytes!
         mov     si, rwc_io_buf + 8
         mov     di, [rwc_out_off]
         mov     word [rwc_target_cnt], 2048
         call    rwc_decode_mono_es32
+        mov     word [rwc_last_pcm_bytes], 8192
 
 .rwc_ok:
         popad
@@ -105,6 +128,8 @@ rwc_decode_to_es_di:
         popad
         stc
         retn
+
+; 18/12/2026
 
 ; ----------------------------------------------------------------------------
 ; Macro: 32-bit Signed 4-Mode Slope Prediction & Reconstruction

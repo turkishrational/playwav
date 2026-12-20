@@ -5,7 +5,7 @@
 ;
 ; 16/12/2026			    - play music from multiple rwc/wav files -
 ;
-; [ Last Modification: 18/12/2026 ]  ; (RWC v0.2)
+; [ Last Modification: 19/12/2026 ]  ; (RWC v0.2)
 ;
 ; Modified from CGAPLAY.COM .wav player program by Erdogan Tan, 04/02/2025
 ;	        (cgaplay.asm)
@@ -1223,8 +1223,9 @@ getWAVParameters:
         cmp     ax, 32
         jb      short gwavp_retn ; cf = 1
 
-        ; --- RWC v0.1 Dosya Kontrolü ("RWC", 0x01) ---
-        cmp     dword [WAVFILEHEADERbuff], 01435752h ; 'R','W','C',01h (little-endian)
+        ; 18/12/2026
+        ; --- RWC v0.2 Dosya Kontrolü ("RWC", 0x02) ---
+        cmp     dword [WAVFILEHEADERbuff], 02435752h ; 'R','W','C',02h (little-endian)
         je      getRWCParameters
 
         mov     byte [is_rwc], 0        ; Standart WAV dosyası
@@ -5915,6 +5916,7 @@ faz:	db 0
 ; ----------------------------------------------------------------------------
 ; loadFromRWC: AC'97 DMA Tamponunu (AX = Segment) 16 KB Ham PCM ile Doldurur
 ; ----------------------------------------------------------------------------
+; 19/12/2026
 loadFromRWC:
         test    byte [flags], ENDOFFILE
         jz      short .lfrwc_0
@@ -5922,20 +5924,24 @@ loadFromRWC:
         retn
 
 .lfrwc_0:
-        mov     es, ax                  ; ES:0000 = Hedef WAV_BUFFER1 veya WAV_BUFFER2
+        mov     es, ax
         xor     di, di
+        mov     word [count], 0
+.lfrwc_loop:
         call    rwc_decode_to_es_di
         jc      short .lfrwc_eof
-
-        mov     word [count], 16384     ; Progress bar sayacı için 16 KB ilerlet
+        mov     ax, [rwc_last_pcm_bytes]
+        add     [count], ax
+        add     di, ax
+        cmp     word [count], 16384
+        jb      short .lfrwc_loop
         push    cs
         pop     es
         retn
-
 .lfrwc_eof:
-        ; Dosya sonu: kalan tamponu sıfırla doldur
-        xor     di, di
-        mov     cx, 8192
+        mov     cx, 16384
+        sub     cx, [count]
+        shr     cx, 1
         xor     ax, ax
         rep     stosw
         or      byte [flags], ENDOFFILE
@@ -6926,6 +6932,11 @@ move_file_pointer:
 	mov	dx, bx    
 	mov	[LoadedDataBytes], dx
 	mov	[LoadedDataBytes+2], cx
+
+        ; 19/12/2026
+        cmp     byte [is_rwc], 1
+        je      short rwc_seek_16
+
 	add	dx, 44 ; + header
 	adc	cx, 0
 
@@ -6935,6 +6946,136 @@ move_file_pointer:
 	int	21h
 	
 	retn
+
+        ; 19/12/2026
+rwc_seek_16:
+        ; TargetChunk = LoadedDataBytes >> 12 (div 4096)
+        mov     ax, [LoadedDataBytes]
+        mov     dx, [LoadedDataBytes+2]
+        mov     cx, 12
+.shr12:
+        shr     dx, 1
+        rcr     ax, 1
+        loop    .shr12
+
+        ; AX = TargetChunk (0..65535)
+        ; Dosya sonuna tam dayanip sonraki sarkiya atlamayi onle (en az 1 chunk pay birak)
+        mov     bx, [WAVFILEHEADERbuff + 12] ; TotalChunks (low 16)
+        test    bx, bx
+        jz      short .chk_tbl
+        dec     bx
+        cmp     ax, bx
+        jbe     short .chk_tbl
+        mov     ax, bx
+        ; LoadedDataBytes'i sinirlanan TargetChunk ile senkronize et
+        mov     dx, ax
+        xor     cx, cx
+        shl     dx, 1
+        rcl     cx, 1
+        shl     dx, 1
+        rcl     cx, 1
+        shl     dx, 1
+        rcl     cx, 1
+        shl     dx, 1
+        rcl     cx, 1
+        xchg    dh, dl
+        mov     cl, dl
+        xor     dl, dl
+        mov     [LoadedDataBytes], dx
+        mov     [LoadedDataBytes+2], cx
+
+.chk_tbl:
+        cmp     word [rwc_seek_entries], 0
+        je      short .rwc_seek_no_tbl
+        cmp     word [rwc_seek_step], 0
+        je      short .rwc_seek_no_tbl
+
+        ; Tablo indeksini ve kalan chunk sayisini bul:
+        ; AX = TargetChunk / [rwc_seek_step], DX = Remainder chunks
+        xor     dx, dx
+        div     word [rwc_seek_step]
+        cmp     ax, [rwc_seek_entries]
+        jb      short .idx_ok
+        ; Tablo sinirini asiyorsa son tablo girisini al ve kalan farki yeniden hesapla
+        mov     ax, [rwc_seek_entries]
+        dec     ax
+        push    ax
+        mul     word [rwc_seek_step]    ; AX = EntryIdx * SeekStep
+        mov     dx, [LoadedDataBytes]
+        mov     cx, [LoadedDataBytes+2]
+        push    ax
+        mov     ax, dx
+        mov     dx, cx
+        mov     cx, 12
+.shr12_rem:
+        shr     dx, 1
+        rcr     ax, 1
+        loop    .shr12_rem
+        pop     cx                      ; CX = EntryIdx * SeekStep
+        sub     ax, cx
+        mov     dx, ax                  ; DX = Remainder chunks
+        pop     ax                      ; AX = EntryIdx
+.idx_ok:
+        push    dx                      ; Remainder chunk sayisini sakla
+
+        ; SeekTable girisini oku: offset = 32 + idx * 4
+        shl     ax, 1
+        shl     ax, 1
+        add     ax, 32
+        mov     dx, ax
+        xor     cx, cx
+        mov     bx, [filehandle]
+        mov     ax, 4200h
+        int     21h
+
+        mov     dx, rwc_io_buf
+        mov     cx, 4
+        mov     ah, 3Fh
+        int     21h
+
+        mov     dx, [rwc_io_buf]
+        mov     cx, [rwc_io_buf+2]
+        mov     ax, 4200h
+        int     21h
+
+        pop     cx                      ; CX = Kalan chunk sayisi
+        jmp     short .walk_chunks
+
+.rwc_seek_no_tbl:
+        ; Tablosuz (<= 64 KB) dosyalarda basa donup TargetChunk kadar header atla
+        push    ax
+        mov     dx, [rwc_first_chunk_off]
+        mov     cx, [rwc_first_chunk_off+2]
+        mov     bx, [filehandle]
+        mov     ax, 4200h
+        int     21h
+        pop     cx
+
+.walk_chunks:
+        jcxz    .walk_done
+.walk_lp:
+        push    cx
+        mov     bx, [filehandle]
+        mov     dx, rwc_io_buf
+        mov     cx, 8
+        mov     ah, 3Fh
+        int     21h
+        jc      short .walk_abort
+        cmp     ax, 8
+        jb      short .walk_abort
+        mov     dx, [rwc_io_buf]        ; PayloadLen
+        xor     cx, cx
+        mov     ax, 4201h               ; SEEK_CUR + PayloadLen
+        int     21h
+        pop     cx
+        loop    .walk_lp
+        jmp     short .walk_done
+.walk_abort:
+        pop     cx
+.walk_done:
+        and     byte [flags], ~ENDOFFILE
+        clc
+        retn
 
 ; --------------------------------------------------------
 
@@ -7447,7 +7588,6 @@ is_rwc:           resb 1
 ;rwc_tmp_s:       resw 1
 
 ;rwc_sb_cnt:      resb 1
-                  resb 1
 
 ; 18/12/2026 - RWC v0.2
 
@@ -7464,7 +7604,16 @@ rwc_target_cnt:   resw 1
 rwc_rem_samples:  resw 1
 rwc_enc_m_len:    resw 1
 rwc_out_off:      resw 1
+
+; 19/12/2026
+rwc_seek_entries:    resw 1
+rwc_seek_step:       resw 1
+rwc_prev_plen:       resw 1
+rwc_last_pcm_bytes:  resw 1
 alignb 4
+rwc_first_chunk_off: resd 1
+
+;alignb 4
 rwc_bit_buf:      resd 1
 rwc_bit_buf2:     resd 1
 rwc_s1_tmp:       resd 1
@@ -7478,7 +7627,7 @@ rwc_side_buf:     resw 256
 ; 14/11/2024
 bss_end:
 
-rwc_io_buf:  ; 16/2/2026
+rwc_io_buf:  ; 16/12/2026
 ; 01/01/2025
 ; 17/11/2024
 temp_buffer:

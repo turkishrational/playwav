@@ -5,7 +5,7 @@
 ;
 ; 16/12/2026			    - play music from multiple rwc/wav files -
 ;
-; [ Last Modification: 18/12/2026 ]  ; (RWC v0.2)
+; [ Last Modification: 19/12/2026 ]  ; (RWC v0.2)
 ;
 ; Modified from CGAPLAY1.PRG .wav player program by Erdogan Tan, 05/02/2025
 ;	        (cgaplay1.s)
@@ -1450,72 +1450,109 @@ _cf1:
 
 ; ----------------------------------
 
-	; 05/02/2025
-	; 01/12/2024
-	; 14/11/2024 - Erdogan Tan
-getWAVParameters:
+;	; 05/02/2025
+;	; 01/12/2024
+;	; 14/11/2024 - Erdogan Tan
+;
+;getWAVParameters:
 ; reads WAV file header(s) (44 bytes) from the .wav file.
 ; entry: none - assumes file is already open
 ; exit: ax = sample rate (11025, 22050, 44100, 48000)
 ;	cx = number of channels (mono=1, stereo=2)
 ;	dx = bits per sample (8, 16)
 ;	bx = number of bytes per sample (1 to 4)
-
-        ;mov	dx, WAVFILEHEADERbuff
-	;mov	bx, [filehandle]
-        ;mov	cx, 44			; 44 bytes
-	;mov	ah, 3Fh
-        ;int	21h
-	;jc	short gwavp_retn
-	; 01/12/2024 (TRDOS 386)
-	sys	_read, [filehandle], WAVFILEHEADERbuff, 44
-	jc	short gwavp_retn
-
-        ; 17/12/2026 - Google AI
-        ;;;;;
-        cmp     eax, 32
-        jb      short gwavp_retn
-
-        ; 18/12/2026
-        ; Check RWC v0.2 signature: 'R','W','C',02h
-        cmp     dword [WAVFILEHEADERbuff], 02435752h
-        je      getRWCParameters_32
-
-        mov     dword [is_rwc], 0
-        ;;;;; 
-
-	cmp	eax, 44
-	jb	short gwavp_retn
-
-	cmp	dword [RIFF_Format], 'WAVE'
-	jne	short gwavp_stc_retn
-
-	cmp	word [WAVE_AudioFormat], 1 ; Offset 20, must be 1 (= PCM)
-	; 05/02/2025
-	jne	short gwavp_stc_retn
-	;je	short gwavp_retn ; 15/11/2024
-
-	; 05/02/2025
-	; (Open MPT creates wav files with a new type header,
-	;  this program can not use the new type
-	;  because of 'data' offset is not at DATA_SubchunkID.)
-	; ((GoldWave creates common type wav file.))
-	cmp	dword [DATA_SubchunkID], 'data'
-	je	short gwavp_retn
-
-	; 15/11/2024
-	;mov	cx, [WAVE_NumChannels]	; return num of channels in CX
-        ;mov    ax, [WAVE_SampleRate]	; return sample rate in AX
-	;mov	dx, [WAVE_BitsPerSample] 
-					; return bits per sample value in DX
-	;mov	bx, [WAVE_BlockAlign]	; return bytes per sample in BX
+;
+;       ;mov	dx, WAVFILEHEADERbuff
+;	;mov	bx, [filehandle]
+;       ;mov	cx, 44			; 44 bytes
+;	;mov	ah, 3Fh
+;        ;int	21h
+;	;jc	short gwavp_retn
+;	; 01/12/2024 (TRDOS 386)
+;	sys	_read, [filehandle], WAVFILEHEADERbuff, 44
+;	jc	short gwavp_retn
+;
+;       ; 17/12/2026 - Google AI
+;       ;;;;;
+;       cmp     eax, 32
+;       jb      short gwavp_retn
+;
+;       ; 18/12/2026
+;       ; Check RWC v0.2 signature: 'R','W','C',02h
+;       cmp     dword [WAVFILEHEADERbuff], 02435752h
+;       je      getRWCParameters_32
+;
+;       mov     dword [is_rwc], 0
+;       ;;;;;
+;
+;	cmp	eax, 44
+;	jb	short gwavp_retn
+;
+;	cmp	dword [RIFF_Format], 'WAVE'
+;	jne	short gwavp_stc_retn
+;
+;	cmp	word [WAVE_AudioFormat], 1 ; Offset 20, must be 1 (= PCM)
+;	; 05/02/2025
+;	jne	short gwavp_stc_retn
+;	;je	short gwavp_retn ; 15/11/2024
+;
+;	; 05/02/2025
+;	; (Open MPT creates wav files with a new type header,
+;	;  this program can not use the new type
+;	;  because of 'data' offset is not at DATA_SubchunkID.)
+;	; ((GoldWave creates common type wav file.))
+;	cmp	dword [DATA_SubchunkID], 'data'
+;	je	short gwavp_retn
+;
+;	; 15/11/2024
+;	;mov	cx, [WAVE_NumChannels]	; return num of channels in CX
+;       ;mov    ax, [WAVE_SampleRate]	; return sample rate in AX
+;	;mov	dx, [WAVE_BitsPerSample] 
+;					; return bits per sample value in DX
+;	;mov	bx, [WAVE_BlockAlign]	; return bytes per sample in BX
+;;gwavp_retn:
+;        ;retn
+;
+;gwavp_stc_retn:
+;	stc
 ;gwavp_retn:
-        ;retn
+;	retn
+
+        ; 19/012/2026 - Google AI - RWC v0.2 
+getWAVParameters:
+        ; Ýlk olarak 32 bayt oku (RWC v0.2 baþlýðý tam 32 bayttýr, ek seek gerektirmez)
+        sys     _read, [filehandle], WAVFILEHEADERbuff, 32
+        jc      short gwavp_retn
+
+        cmp     eax, 32
+        jb      short gwavp_stc_retn
+
+        ; RWC v0.2 imza kontrolü: 'R','W','C',02h
+        cmp     dword [WAVFILEHEADERbuff], 02435752h
+        jne     short gwavp_not_rwc
+        mov     word [WAVE_NumChannels], 2          ; AC'97 sabit Stereo çýkýþ
+        jmp     getRWCParameters_32
+
+gwavp_not_rwc:
+        mov     dword [is_rwc], 0
+
+        ; Standart WAV ise kalan 12 baytý okuyup 44 baytlýk baþlýðý tamamla
+        sys     _read, [filehandle], WAVFILEHEADERbuff + 32, 12
+        jc      short gwavp_retn
+        cmp     eax, 12
+        jb      short gwavp_stc_retn
+
+        cmp     dword [RIFF_Format], 'WAVE'
+        jne     short gwavp_stc_retn
+        cmp     word [WAVE_AudioFormat], 1
+        jne     short gwavp_stc_retn
+        cmp     dword [DATA_SubchunkID], 'data'
+        je      short gwavp_retn
 
 gwavp_stc_retn:
-	stc
+        stc
 gwavp_retn:
-	retn
+        retn
 
 ; -------------------------------------------------------
 %include "rwc_dec.s"  ; 17/12/2026 - Google AI
@@ -1528,6 +1565,8 @@ gwavp_retn:
 ; (WAVBUFFER_1 or WAVBUFFER_2).
 ; ----------------------------------------------------------------------------
 ; 18/12/2026
+
+; 19/12/2026
 loadFromRWC_AC97_32:
         test    byte [flags], ENDOFFILE
         jz      short .lfrwc_start
@@ -1536,18 +1575,25 @@ loadFromRWC_AC97_32:
 
 .lfrwc_start:
         mov     dword [count], 0
-        mov     ecx, 16                 ; 16 x 4096 = 65536 bytes
+        mov     eax, 4096
+        mov     ecx, 16                 ; Stereo: 16 x 4096 = 65536 bayt
+        cmp     dword [rwc_src_channels], 1
+        jne     short .lfrwc_loop
+        mov     eax, 8192               ; Mono->Stereo: 8 x 8192 = 65536 bayt
+        mov     ecx, 8
 
 .lfrwc_loop:
+        push    eax
         push    ecx
         push    edi
         call    rwc_decode_to_edi_32
         pop     edi
         pop     ecx
+        pop     eax
         jc      short .lfrwc_eof
 
-        add     dword [count], 4096
-        add     edi, 4096
+        add     [count], eax
+        add     edi, eax
         dec     ecx
         jnz     short .lfrwc_loop
 
@@ -1572,15 +1618,22 @@ load_rwc_22khz_nonvra_32:
 .ok22:
         push    edi
         mov     edi, temp_buffer
-        mov     ecx, 4                  ; 4 x 4096 = 16384 bytes
+        mov     eax, 4096
+        mov     ecx, 4                  ; Stereo: 4 x 4096 = 16384 bayt
+        cmp     dword [rwc_src_channels], 1
+        jne     short .lp22
+        mov     eax, 8192               ; Mono->Stereo: 2 x 8192 = 16384 bayt
+        mov     ecx, 2
 .lp22:
+        push    eax
         push    ecx
         push    edi
         call    rwc_decode_to_edi_32
         pop     edi
         pop     ecx
+        pop     eax
         jc      short .eof22
-        add     edi, 4096
+        add     edi, eax
         dec     ecx
         jnz     short .lp22
         pop     edi
@@ -1600,15 +1653,22 @@ load_rwc_44khz_nonvra_32:
 .ok44:
         push    edi
         mov     edi, temp_buffer
-        mov     ecx, 4                  ; 4 x 4096 = 16384 bytes
+        mov     eax, 4096
+        mov     ecx, 4                  ; Stereo: 4 x 4096 = 16384 bayt
+        cmp     dword [rwc_src_channels], 1
+        jne     short .lp44
+        mov     eax, 8192               ; Mono->Stereo: 2 x 8192 = 16384 bayt
+        mov     ecx, 2
 .lp44:
+        push    eax
         push    ecx
         push    edi
         call    rwc_decode_to_edi_32
         pop     edi
         pop     ecx
+        pop     eax
         jc      short .eof44
-        add     edi, 4096
+        add     edi, eax
         dec     ecx
         jnz     short .lp44
         pop     edi
@@ -7511,11 +7571,15 @@ Player_ProcessKey_Forwards:
 	mov	cl, 'F'
 	;jmp	short Player_ProcessKey_B_or_F
 
-	; 01/12/2024 (32bit regsisters)
+	; 01/12/2024 (32bit registers)
 Player_ProcessKey_B_or_F:
 	; 17/11/2024
 	; 04/11/2024
 	; (Ref: player.asm, Matan Alfasi, 2017)
+
+        ; 19/12/2026 - Google AI
+        cmp     dword [is_rwc], 1
+        je      rwc_seek_fb_32
   
 	; 04/11/2024
 	mov	eax, 5
@@ -7538,6 +7602,13 @@ move_backward:
 	sub	ecx, eax
 	jnc	short move_file_pointer
 move_to_beginning:
+        ; 19/12/2026 - Google AI 
+        cmp     dword [is_rwc], 1
+        jne     short .mtb_wav
+        mov     dword [rwc_cur_chunk], 0
+        mov     cl, 'B'
+        jmp     rwc_seek_fb_32
+.mtb_wav:
 	;xor	cx, cx ; 0
 	;xor	bx, bx ; 0
 	xor	ecx, ecx
@@ -8134,8 +8205,14 @@ is_rwc:           resd 1
 ;rwc_io_buf:      resb 4608
 
 ; 18/12/2026 - RWC v0.2
-
+; 19/12/2026
 rwc_src_channels: resd 1
+rwc_total_chunks: resd 1
+rwc_seek_entries: resd 1
+rwc_seek_step:    resd 1
+rwc_first_chunk:  resd 1
+rwc_step_chunks:  resd 1
+rwc_cur_chunk:    resd 1
 rwc_enc_m_len:    resd 1
 rwc_out_ptr:      resd 1
 rwc_target_cnt:   resd 1

@@ -5,7 +5,7 @@
 ;
 ; 16/12/2026			    - play music from multiple rwc/wav files -
 ;
-; [ Last Modification: 18/12/2026 ] ; (RWC v0.2)
+; [ Last Modification: 19/12/2026 ] ; (RWC v0.2)
 ;
 ; Modified from CGAPLAY2.COM .wav player program by Erdogan Tan, 07/02/2025
 ;	        (cgaplay2.asm)
@@ -666,7 +666,6 @@ tL3:
         cmp     byte [is_rwc], 1
         jne     short .not_rwc_step
         mov     bx, 16384      ; RWC icin tam 16384 bayt (wav_buffer2)
-
 .not_rwc_step:
         add     ax, bx
         ; -------------------------
@@ -1147,13 +1146,15 @@ getWAVParameters:
         cmp     ax, 32
         jb      short gwavp_stc_retn
 
-        ; Check for RWC v0.1 signature: 'R','W','C',01h
-        ;cmp    dword [WAVFILEHEADERbuff], 01435752h
+        ; 18/12/2026 
+        ; Check for RWC v0.2 signature: 'R','W','C',02h
+        ;cmp    dword [WAVFILEHEADERbuff], 02435752h
         ;je     short getRWCParameters
         ; 17/12/2026 - 8086 compatibility
         cmp     word [WAVFILEHEADERbuff], 5752h
         jne     short gwavp_not_rwc
-        cmp     word [WAVFILEHEADERbuff+2], 0143h
+        ; 18/12/2026
+        cmp     word [WAVFILEHEADERbuff+2], 0243h
         je      short getRWCParameters
 gwavp_not_rwc:
         mov     byte [is_rwc], 0 
@@ -1324,27 +1325,34 @@ lff_4:
         ; 16/12/2026 - Google AI - RWC load & play procedures
         ; ----------------------------------------------------------
 
+; 19/2026 - RWC v0.2
 ; ----------------------------------------------------------------------------
 ; loadFromRWC (SB16 16-bit Real Mode In-Place Decoder)
 ; Giriþ: AX = Hedef DMA yarým tampon ofseti (wav_buffer1 veya wav_buffer2)
 ; Çýkýþ: CF = 0 baþarýlý (16384 bayt açýldý), CF = 1 EOF
 ; ----------------------------------------------------------------------------
 loadFromRWC:
-        push    ax                   ; Hedef DMA ofsetini sakla (wav_buffer1 / wav_buffer2)
+        push    ax
         push    cs
         pop     es                   ; ES = DS = CS
         mov     di, ax
+        mov     word [count], 0
+.lfrwc_lp:
         call    rwc_decode_to_es_di
-        pop     di                   ; EOF durumunda padfill icin hedef ofset
         jc      short lfrwc_eof
+        add     word [count], 4096
+        add     di, 4096
+        cmp     word [count], 16384
+        jb      short .lfrwc_lp
 
-        mov     word [count], 16384
-        ;clc
+        pop     ax                   ; Stack temizle
+        clc
         retn
 
 lfrwc_eof:
+        pop     di                   ; Hedef yarim tampon baslangici
+        mov     ax, [count]
         mov     cx, 16384
-        xor     ax, ax
         call    padfill
         or      byte [flags], ENDOFFILE
         retn
@@ -2060,6 +2068,11 @@ lights_16m_on_buff_2:
 	;mov	dx, [WAV_BUFFER2]
 	; 02/01/2025
 	mov	dx, wav_buffer2
+	;jmp	short lights_16m_on
+        ; 19/12/2026 - Google AI
+        cmp     byte [is_rwc], 1
+        jne     short lights_16m_on
+        mov     dx, dma_buffer + 16384  ; RWC 2. yarim tampon = +16384
 	jmp	short lights_16m_on
 lights_16m_on_buff_1:
 	; 01/01/2025
@@ -2071,12 +2084,20 @@ lights_16m_on:
 	jne	short lights_16m_on_2
 	mov	bx, [wpoints_dif]
 	mov	si, [pbuf_o]
-	;mov	cx, [buffersize] ; samples
-	;; 01/01/2025
-	;shl	cx, 1  ; bytes
-	; 02/01/2025
+        ; 19/12/2026 - Google AI
+        cmp     byte [is_rwc], 1
+        jne     short .uwp16m_wav
+        ; RWC 16384 bayt yarim tampon (320 mono ornek = 640 bayt)
+        mov     cx, 16384 - 640
+        add     si, bx
+        jc      short lights_16m_on_1
+        cmp     si, cx
+        jna     short lights_16m_on_3
+        jmp     short lights_16m_on_1
+
+.uwp16m_wav:
 	mov	cx, LOADSIZE
-	sub	cx, bx ; sub cx, [wpoints_dif]
+	sub	cx, bx
 	add	si, bx
 	jc	short lights_16m_on_1
 	cmp	si, cx
@@ -2084,7 +2105,6 @@ lights_16m_on:
 lights_16m_on_1:
 	mov	si, cx
 	jmp	short lights_16m_on_3
-
 lights_16m_on_2:
 	; 29/12/2024
 	mov	[pbuf_s], dx
@@ -3000,6 +3020,11 @@ move_file_pointer:
 	mov	dx, bx    
 	mov	[LoadedDataBytes], dx
 	mov	[LoadedDataBytes+2], cx
+
+        ; 19/12/2026
+        cmp     byte [is_rwc], 1
+        je      short rwc_seek_16
+
 	add	dx, 44 ; + header
 	adc	cx, 0
 
@@ -3009,6 +3034,136 @@ move_file_pointer:
 	int	21h
 	
 	retn
+
+        ; 19/12/2026
+rwc_seek_16:
+        ; TargetChunk = LoadedDataBytes >> 12 (div 4096)
+        mov     ax, [LoadedDataBytes]
+        mov     dx, [LoadedDataBytes+2]
+        mov     cx, 12
+.shr12:
+        shr     dx, 1
+        rcr     ax, 1
+        loop    .shr12
+
+        ; AX = TargetChunk (0..65535)
+        ; Dosya sonuna tam dayanip sonraki sarkiya atlamayi onle (en az 1 chunk pay birak)
+        mov     bx, [WAVFILEHEADERbuff + 12] ; TotalChunks (low 16)
+        test    bx, bx
+        jz      short .chk_tbl
+        dec     bx
+        cmp     ax, bx
+        jbe     short .chk_tbl
+        mov     ax, bx
+        ; LoadedDataBytes'i sinirlanan TargetChunk ile senkronize et
+        mov     dx, ax
+        xor     cx, cx
+        shl     dx, 1
+        rcl     cx, 1
+        shl     dx, 1
+        rcl     cx, 1
+        shl     dx, 1
+        rcl     cx, 1
+        shl     dx, 1
+        rcl     cx, 1
+        xchg    dh, dl
+        mov     cl, dl
+        xor     dl, dl
+        mov     [LoadedDataBytes], dx
+        mov     [LoadedDataBytes+2], cx
+
+.chk_tbl:
+        cmp     word [rwc_seek_entries], 0
+        je      short .rwc_seek_no_tbl
+        cmp     word [rwc_seek_step], 0
+        je      short .rwc_seek_no_tbl
+
+        ; Tablo indeksini ve kalan chunk sayisini bul:
+        ; AX = TargetChunk / [rwc_seek_step], DX = Remainder chunks
+        xor     dx, dx
+        div     word [rwc_seek_step]
+        cmp     ax, [rwc_seek_entries]
+        jb      short .idx_ok
+        ; Tablo sinirini asiyorsa son tablo girisini al ve kalan farki yeniden hesapla
+        mov     ax, [rwc_seek_entries]
+        dec     ax
+        push    ax
+        mul     word [rwc_seek_step]    ; AX = EntryIdx * SeekStep
+        mov     dx, [LoadedDataBytes]
+        mov     cx, [LoadedDataBytes+2]
+        push    ax
+        mov     ax, dx
+        mov     dx, cx
+        mov     cx, 12
+.shr12_rem:
+        shr     dx, 1
+        rcr     ax, 1
+        loop    .shr12_rem
+        pop     cx                      ; CX = EntryIdx * SeekStep
+        sub     ax, cx
+        mov     dx, ax                  ; DX = Remainder chunks
+        pop     ax                      ; AX = EntryIdx
+.idx_ok:
+        push    dx                      ; Remainder chunk sayisini sakla
+
+        ; SeekTable girisini oku: offset = 32 + idx * 4
+        shl     ax, 1
+        shl     ax, 1
+        add     ax, 32
+        mov     dx, ax
+        xor     cx, cx
+        mov     bx, [filehandle]
+        mov     ax, 4200h
+        int     21h
+
+        mov     dx, rwc_io_buf
+        mov     cx, 4
+        mov     ah, 3Fh
+        int     21h
+
+        mov     dx, [rwc_io_buf]
+        mov     cx, [rwc_io_buf+2]
+        mov     ax, 4200h
+        int     21h
+
+        pop     cx                      ; CX = Kalan chunk sayisi
+        jmp     short .walk_chunks
+
+.rwc_seek_no_tbl:
+        ; Tablosuz (<= 64 KB) dosyalarda basa donup TargetChunk kadar header atla
+        push    ax
+        mov     dx, [rwc_first_chunk_off]
+        mov     cx, [rwc_first_chunk_off+2]
+        mov     bx, [filehandle]
+        mov     ax, 4200h
+        int     21h
+        pop     cx
+
+.walk_chunks:
+        jcxz    .walk_done
+.walk_lp:
+        push    cx
+        mov     bx, [filehandle]
+        mov     dx, rwc_io_buf
+        mov     cx, 8
+        mov     ah, 3Fh
+        int     21h
+        jc      short .walk_abort
+        cmp     ax, 8
+        jb      short .walk_abort
+        mov     dx, [rwc_io_buf]        ; PayloadLen
+        xor     cx, cx
+        mov     ax, 4201h               ; SEEK_CUR + PayloadLen
+        int     21h
+        pop     cx
+        loop    .walk_lp
+        jmp     short .walk_done
+.walk_abort:
+        pop     cx
+.walk_done:
+        and     byte [flags], ~ENDOFFILE
+        clc
+        retn
 
 ; --------------------------------------------------------
 
@@ -3358,8 +3513,18 @@ rwc_rem_samples:  resw 1
 rwc_tmp_ptr:      resw 1
 rwc_enc_m_len:    resw 1
 rwc_out_off:      resw 1
-rwc_side_buf:     resw 256
-rwc_io_buf:       resb 1216
+;rwc_side_buf:    resw 256
+;rwc_io_buf:      resb 1216
+
+; 19/12/2026
+
+rwc_seek_entries:    resw 1
+rwc_seek_step:       resw 1
+rwc_prev_plen:       resw 1
+rwc_first_chunk_off: resd 1
+
+rwc_side_buf:    resw 256
+rwc_io_buf:      resb 1216
 
 ; ------------------------
 

@@ -9,11 +9,12 @@
 ;   rwc2wav_asm.exe test_v2.rwc asm_v2.wav
 ;   fc /b test_v2_dec.wav asm_v2.wav
 ; ****************************************************************************
+; 18/12/2026 - 19/12/2026 - Google AI (& Erdogan Tan)
 
 [BITS 32]
 
 global _main
-extern _fopen, _fread, _fwrite, _fclose, _printf
+extern _fopen, _fread, _fwrite, _fseek, _fclose, _printf
 
 section .data
     mode_rb         db "rb", 0
@@ -131,6 +132,20 @@ _main:
     add     eax, 36
     mov     [wav_hdr + 4], eax
 
+    ; 19/12/2026 
+    ; Skip optional uint32 Seek Table at 0x20 if SeekTableEntries > 0
+    movzx   eax, word [file_hdr_buf + 20]
+    test    eax, eax
+    jz      short .no_seek_tbl
+    shl     eax, 2
+    add     eax, 32
+    push    0                       ; SEEK_SET
+    push    eax
+    push    dword [fin]
+    call    _fseek
+    add     esp, 12
+.no_seek_tbl:
+
     mov     esi, [ebp + 12]
     push    mode_wb
     push    dword [esi + 8]
@@ -223,8 +238,12 @@ rwc_decode_win32_v2:
     cmp     eax, 8
     jb      .rwc_eof
 
-    movzx   edx, word [rwc_io_buf]
-    movzx   eax, word [rwc_io_buf + 3]
+    ; 19/12/2026
+    ; Single 32-bit aligned read: 
+    ; EDX = PayloadLen @ 0x00, EAX = MidPayloadLen @ 0x02
+    mov     eax, [rwc_io_buf]
+    movzx   edx, ax
+    shr     eax, 16
     mov     [rwc_enc_m_len], eax
     cmp     edx, 1200
     ja      .rwc_eof

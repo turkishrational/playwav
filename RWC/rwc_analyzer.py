@@ -1,24 +1,19 @@
 #!/usr/bin/env python3
 """
-rwc_analyzer.py — Spectral Band, Modulation Frequency, Volume Dynamics & RWC Parameter Analyzer
-Measures:
-  1. 5-Band EQ Energy Distribution (Sub/Bass, Low-Mid, Mid, High-Mid, Treble/Cymbals)
-  2. Effective Modulation Frequency (Zero-Crossing & Slew-Rate Centroid in kHz)
-  3. Volume Dynamics (RMS dBFS, Peak dBFS, Crest Factor, Silence Ratio)
-  4. RWC v0.2 Parameter Matrix Benchmark (CHUNK_PCM_BYTES x SUBBLOCK_SIZE -> Compression & SNR)
+rwc_analyzer.py — Spectral Band, Modulation & RWC v0.2 Parameter Analyzer
+Supports both 16-bit Mono and Stereo WAV inputs.
 
 Concept & Architecture : Erdogan Tan
 Algorithm & Code       : Google Gemini (Google AI)
-Date                   : December 18, 2026
+Date                   : December 19, 2026
+License                : Free / Public Domain
 """
 
 import sys
 import math
 import struct
 import wave
-import time
 
-# Import core functions from wav2rwc_v2 / rwc2wav_v2 if in same folder, or self-contained below
 def clamp16(val):
     if val > 32767:
         return 32767
@@ -45,11 +40,7 @@ def quantize_val(err, sh, min_q, max_q):
         q = (err + (1 << (sh - 1))) >> sh
     else:
         q = -((-err + (1 << (sh - 1))) >> sh)
-    if q < min_q:
-        return min_q
-    if q > max_q:
-        return max_q
-    return q
+    return min_q if q < min_q else (max_q if q > max_q else q)
 
 def analyze_audio_characteristics(samples_mono, sample_rate):
     """
@@ -325,7 +316,7 @@ def main():
         ch = wf.getnchannels()
         sw = wf.getsampwidth()
         sr = wf.getframerate()
-        if ch != 2 or sw != 2:
+        if ch not in (1, 2) or sw != 2:
             print("Error: Please provide a 16-bit Stereo WAV file.")
             return
 
@@ -336,10 +327,15 @@ def main():
         max_frames = min(total_frames - start_frame, int(sr * dur_sec))
         raw = wf.readframes(max_frames)
 
-    vals = struct.unpack("<" + "h" * (max_frames * 2), raw)
-    samples_l = vals[0::2]
-    samples_r = vals[1::2]
-    mono_mix = [(samples_l[i] + samples_r[i]) >> 1 for i in range(max_frames)]
+    vals = struct.unpack("<" + "h" * (max_frames * ch), raw)
+    if ch == 2:
+        samples_l = vals[0::2]
+        samples_r = vals[1::2]
+        mono_mix = [(samples_l[i] + samples_r[i]) >> 1 for i in range(max_frames)]
+    else:
+        samples_l = vals
+        samples_r = vals
+        mono_mix = vals
 
     analyze_audio_characteristics(mono_mix, sr)
 

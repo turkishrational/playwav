@@ -1,11 +1,13 @@
 /*
- * rwcplay_win32.c — Real-Time Win32 Console Audio Player for RWC v0.2
- * Compile (MinGW GCC): gcc rwcplay_win32.c -lwinmm -O2 -o rwcplay.exe
- * Compile (MSVC)     : cl rwcplay_win32.c winmm.lib
+ * rwcplay_win32.c — Real-Time Win32 Console Player for RWC v0.2
+ * Plays 16-bit Mono/Stereo .rwc files using WinMM waveOut API.
+ * Supports aligned 8-byte chunk headers and optional uint32 seek table.
+ * Build: gcc rwcplay_win32.c -lwinmm -O2 -o rwcplay.exe
  *
  * Concept & Architecture : Erdogan Tan
- * Implementation         : Google Gemini (Google AI)
- * Date                   : December 18, 2026
+ * Algorithm & Code       : Google Gemini (Google AI)
+ * Date                   : December 19, 2026
+ * License                : Free / Public Domain
  */
 
 #include <windows.h>
@@ -17,6 +19,17 @@
 
 #define NUM_BUFFERS 4
 #define CHUNK_BYTES 4096
+
+static void print_banner(void) {
+    printf("; 19/12/2026\n");
+    printf("; --------------------------------------------------\n");
+    printf("; RWC — Retro Wave Compressed Audio Format (v0.2)\n");
+    printf("; Concept & Architecture : Erdogan Tan\n");
+    printf("; Algorithm & Code       : Google Gemini (Google AI)\n");
+    printf("; Date                   : December 19, 2026\n");
+    printf("; License                : Free / Public Domain\n");
+    printf("; --------------------------------------------------\n");
+}
 
 static inline int16_t clamp16(int32_t v) {
     if (v > 32767) return 32767;
@@ -84,7 +97,9 @@ static void decode_channel_v2(const uint8_t *buf, int16_t *out, int count) {
             const uint8_t *gp = buf + pos;
             int rem = end - idx;
             while (rem > 0) {
-                uint32_t v24 = ((uint32_t)gp[0] << 16) | ((uint32_t)gp[1] << 8) | gp[2];
+                uint32_t v24 = ((uint32_t)gp[0] << 16)
+
+                             | ((uint32_t)gp[1] << 8) | gp[2];
                 gp += 3;
                 int take = rem >= 8 ? 8 : rem;
                 for (int k = 0; k < take; k++) {
@@ -115,6 +130,7 @@ static void decode_channel_v2(const uint8_t *buf, int16_t *out, int count) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
+        print_banner();
         printf("Usage: rwcplay <file_v2.rwc>\n");
         return 1;
     }
@@ -133,6 +149,11 @@ int main(int argc, char **argv) {
     uint16_t sample_rate = hdr[6] | (hdr[7] << 8);
     uint32_t total_chunks = *(uint32_t *)(hdr + 12);
     uint32_t orig_bytes = *(uint32_t *)(hdr + 16);
+    uint16_t seek_entries = hdr[20] | (hdr[21] << 8);
+
+    if (seek_entries > 0) {
+        fseek(f, 32L + (long)seek_entries * 4L, SEEK_SET);
+    }
 
     WAVEFORMATEX wfx = {0};
     wfx.wFormatTag = WAVE_FORMAT_PCM;
@@ -143,14 +164,17 @@ int main(int argc, char **argv) {
     wfx.nAvgBytesPerSec = sample_rate * wfx.nBlockAlign;
 
     HWAVEOUT hWaveOut;
-    if (waveOutOpen(&hWaveOut, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) != MMSYSERR_NOERROR) {
+    if (waveOutOpen(&hWaveOut, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL)
+        != MMSYSERR_NOERROR) {
         printf("Failed to open audio device.\n");
         fclose(f);
         return 1;
     }
 
-    printf("Playing RWC v0.2: %s (%u Hz, %s, %u chunks)\n",
-           argv[1], sample_rate, channels == 2 ? "Stereo" : "Mono", total_chunks);
+    printf("Playing RWC v0.2: %s (%u Hz, %s, %u chunks, Seek: %u)\n",
+           argv[1], sample_rate,
+           channels == 2 ? "Stereo" : "Mono",
+           total_chunks, seek_entries);
 
     WAVEHDR whdr[NUM_BUFFERS] = {0};
     uint8_t pcm_buf[NUM_BUFFERS][CHUNK_BYTES];
@@ -172,8 +196,9 @@ int main(int argc, char **argv) {
 
         uint8_t chdr[8];
         if (fread(chdr, 1, 8, f) != 8) break;
+        /* Aligned 8-byte header: 0x00=PayloadLen, 0x02=MidPayloadLen */
         uint16_t plen = chdr[0] | (chdr[1] << 8);
-        uint16_t mlen = chdr[3] | (chdr[4] << 8);
+        uint16_t mlen = chdr[2] | (chdr[3] << 8);
         if (plen > sizeof(io_buf) || fread(io_buf, 1, plen, f) != plen) break;
 
         int16_t *dst = (int16_t *)pcm_buf[cur_buf];
@@ -217,3 +242,4 @@ int main(int argc, char **argv) {
     printf("Playback finished.\n");
     return 0;
 }
+

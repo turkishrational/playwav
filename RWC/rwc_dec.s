@@ -2,59 +2,274 @@
 ; rwc_dec.s - 32-bit Flat Binary Decoder Module for TRDOS 386 (RWC v0.2)
 ; ----------------------------------------------------------------------------
 ; Pure 32-bit integer shift/add arithmetic (zero MUL, DIV, or FPU).
-; Decodes 1 RWC v0.2 chunk into 4,096 bytes (1024 stereo or 2048 mono 16-bit
-; PCM samples) at EDI.
+; Decodes 1 RWC v0.2 chunk into 4,096 bytes (or 8,192 bytes when expanding
+; 16-bit Mono -> Stereo for AC'97) at EDI.
 ;
 ; Concept & Architecture : Erdogan Tan
 ; Algorithm & Code       : Google Gemini (Google AI)
-; Date                   : December 18, 2026
+; Date                   : December 19, 2026
 ; License                : Free / Public Domain
 ; ****************************************************************************
 
 getRWCParameters_32:
         mov     dword [is_rwc], 1
+        mov     dword [rwc_cur_chunk], 0
+
+        ; 1. Read TotalChunks @ 0x0C, SeekTableEntries @ 0x14, SeekStepChunks @ 0x16
+        ;    BEFORE overwriting WAVE_AudioFormat (+20)!
+        mov     eax, [WAVFILEHEADERbuff + 12]
+        mov     [rwc_total_chunks], eax
+
+        movzx   ecx, word [WAVFILEHEADERbuff + 20]  ; SeekTableEntries @ 0x14
+        mov     [rwc_seek_entries], ecx
+        movzx   eax, word [WAVFILEHEADERbuff + 22]  ; SeekStepChunks @ 0x16
+        mov     [rwc_seek_step], eax
+
+        mov     eax, ecx
+        shl     eax, 2
+        add     eax, 32
+        mov     [rwc_first_chunk], eax              ; FirstChunkOffset = 32 + entries*4
+
+        test    ecx, ecx
+        jz      short .no_seek_tbl
+        mov     ecx, eax
+        mov     ebx, [filehandle]
+        xor     edx, edx                            ; SEEK_SET = 0
+        mov     eax, 19                             ; sysseek
+        int     40h
+.no_seek_tbl:
+
         mov     word [WAVE_AudioFormat], 1
 
         movzx   eax, byte [WAVFILEHEADERbuff + 4]   ; Channels (1 = Mono, 2 = Stereo)
         mov     [rwc_src_channels], eax
-        mov     word [WAVE_NumChannels], 2          ; Output Stereo
+
+        ; AC'97 (rwcplay1.s) sets WAVE_NumChannels = 2 before calling,
+        ; SB16 (rwcplay2.s) sets WAVE_NumChannels = 0 to use native channels.
+        cmp     word [WAVE_NumChannels], 2
+        je      short .ch_ready
+        mov     [WAVE_NumChannels], ax
+.ch_ready:
         movzx   eax, byte [WAVFILEHEADERbuff + 5]   ; BitsPerSample (16)
         mov     [WAVE_BitsPerSample], ax
         movzx   eax, word [WAVFILEHEADERbuff + 6]   ; SampleRate
         mov     [WAVE_SampleRate], eax
-        mov     word [WAVE_BlockAlign], 4
 
-        mov     eax, [WAVFILEHEADERbuff + 16]       ; OrigDataBytes
+        ; Calculate 5-second chunk step (use header SeekStepChunks if > 0)
+        mov     eax, [rwc_seek_step]
+        test    eax, eax
+        jnz     short .step_ok
+        mov     eax, [WAVE_SampleRate]
+        lea     eax, [eax + eax * 4]                ; SampleRate * 5
         cmp     dword [rwc_src_channels], 1
+        je      short .step_mono
+        add     eax, 512
+        shr     eax, 10                             ; Stereo: 1024 frames/chunk
+        jmp     short .step_min
+.step_mono:
+        add     eax, 1024
+        shr     eax, 11                             ; Mono: 2048 samples/chunk
+.step_min:
+        test    eax, eax
+        jnz     short .step_ok
+        inc     eax
+.step_ok:
+        mov     [rwc_step_chunks], eax
+
+        ; BlockAlign = WAVE_NumChannels * 2 (2 for Mono, 4 for Stereo)
+        movzx   eax, word [WAVE_NumChannels]
+        shl     eax, 1
+        mov     [WAVE_BlockAlign], ax
+
+        ; OrigDataBytes: if source is Mono (1) and output is Stereo (2), double size
+        mov     eax, [WAVFILEHEADERbuff + 16]
+        cmp     dword [rwc_src_channels], 1
+        jne     short .set_orig
+        cmp     word [WAVE_NumChannels], 2
         jne     short .set_orig
         shl     eax, 1
 .set_orig:
         mov     [DATA_SubchunkSize], eax
-
-        mov     ebx, [filehandle]
-        mov     ecx, 32
-        xor     edx, edx
-        mov     eax, 19                             ; sysseek
-        int     40h
         clc
         retn
 
+; ----------------------------------------------------------------------------
+; rwc_seek_fb_32:
+; 5-second Forward ('F') / Backward ('B') seek for RWC v0.2
+; Input : CL = 'F' (Forward) or 'B' (Backward)
+; Output: File pointer positioned at target chunk, [LoadedDataBytes] updated.
+; ----------------------------------------------------------------------------
+rwc_seek_fb_32:
+        pushad
+        mov     eax, [rwc_cur_chunk]
+        mov     edx, [rwc_step_chunks]
+
+        cmp     cl, 'B'
+        jne     short .calc_fwd
+        sub     eax, edx
+        jnc     short .target_ready
+        xor     eax, eax
+        jmp     short .target_ready
+
+.calc_fwd:
+        add     eax, edx
+        mov     edx, [rwc_total_chunks]
+        test    edx, edx
+        jz      short .target_ready
+        dec     edx                                 ; Keep at least 1 chunk before EOF on 'F'
+        cmp     eax, edx
+        jbe     short .target_ready
+        mov     eax, edx
+
+.target_ready:
+        ; EAX = TargetChunk (0 .. rwc_total_chunks)
+        mov     [rwc_cur_chunk], eax
+
+        ; Update LoadedDataBytes = TargetChunk * OutChunkBytes (4096 or 8192)
+        mov     edx, eax
+        shl     edx, 12                             ; * 4096
+        cmp     dword [rwc_src_channels], 1
+        jne     short .ldb_ok
+        cmp     word [WAVE_NumChannels], 2
+        jne     short .ldb_ok
+        shl     edx, 1                              ; AC'97 Mono->Stereo = 8192/chunk
+.ldb_ok:
+        cmp     edx, [DATA_SubchunkSize]
+        jbe     short .ldb_store
+        mov     edx, [DATA_SubchunkSize]
+.ldb_store:
+        mov     [LoadedDataBytes], edx
+        and     byte [flags], ~ENDOFFILE
+
+        ; If TargetChunk == TotalChunks, seek to EOF
+        cmp     eax, [rwc_total_chunks]
+        jae     .seek_to_eof
+
+        ; If TargetChunk == 0, seek directly to rwc_first_chunk
+        test    eax, eax
+        jz      .seek_to_start
+
+        ; Check if Seek Table is available (rwc_seek_entries > 0 && rwc_seek_step > 0)
+        mov     ecx, [rwc_seek_step]
+        test    ecx, ecx
+        jz      .seek_from_start
+        cmp     dword [rwc_seek_entries], 0
+        je      .seek_from_start
+
+        ; EntryIdx = TargetChunk / rwc_seek_step
+        xor     edx, edx
+        div     ecx                                 ; EAX = EntryIdx, EDX = RemChunks
+        cmp     eax, [rwc_seek_entries]
+        jb      short .entry_ok
+        mov     eax, [rwc_seek_entries]
+        dec     eax
+        ; Recompute RemChunks = TargetChunk - (EntryIdx * rwc_seek_step)
+        mov     edx, eax
+        imul    edx, ecx
+        mov     esi, [rwc_cur_chunk]
+        sub     esi, edx
+        mov     edx, esi
+.entry_ok:
+        mov     esi, edx                            ; ESI = remaining chunks to walk
+
+        ; Read uint32 chunk offset at 32 + EntryIdx * 4
+        lea     ecx, [32 + eax * 4]
+        mov     ebx, [filehandle]
+        xor     edx, edx                            ; SEEK_SET = 0
+        mov     eax, 19                             ; sysseek
+        int     40h
+
+        mov     ebx, [filehandle]
+        mov     ecx, rwc_io_buf
+        mov     edx, 4
+        mov     eax, 3                              ; sysread
+        int     40h
+
+        ; Seek to indexed chunk offset
+        mov     ecx, [rwc_io_buf]
+        mov     ebx, [filehandle]
+        xor     edx, edx                            ; SEEK_SET = 0
+        mov     eax, 19                             ; sysseek
+        int     40h
+        jmp     short .walk_forward
+
+.seek_to_start:
+        xor     esi, esi
+        mov     ecx, [rwc_first_chunk]
+        mov     ebx, [filehandle]
+        xor     edx, edx                            ; SEEK_SET = 0
+        mov     eax, 19                             ; sysseek
+        int     40h
+        jmp     short .seek_done
+
+.seek_from_start:
+        mov     esi, [rwc_cur_chunk]                ; Walk ESI chunks from FirstChunkOffset
+        mov     ecx, [rwc_first_chunk]
+        mov     ebx, [filehandle]
+        xor     edx, edx                            ; SEEK_SET = 0
+        mov     eax, 19                             ; sysseek
+        int     40h
+
+.walk_forward:
+        test    esi, esi
+        jz      short .seek_done
+.walk_loop:
+        ; Read 2-byte PayloadLen at start of 8-byte chunk header
+        mov     ebx, [filehandle]
+        mov     ecx, rwc_io_buf
+        mov     edx, 2
+        mov     eax, 3                              ; sysread
+        int     40h
+        cmp     eax, 2
+        jb      short .seek_done
+
+        ; Skip remaining 6 bytes of chunk header + PayloadLen bytes
+        movzx   ecx, word [rwc_io_buf]
+        add     ecx, 6
+        mov     ebx, [filehandle]
+        mov     edx, 1                              ; SEEK_CUR = 1
+        mov     eax, 19                             ; sysseek
+        int     40h
+
+        dec     esi
+        jnz     short .walk_loop
+        jmp     short .seek_done
+
+.seek_to_eof:
+        mov     ebx, [filehandle]
+        xor     ecx, ecx
+        mov     edx, 2                              ; SEEK_END = 2
+        mov     eax, 19                             ; sysseek
+        int     40h
+
+.seek_done:
+        popad
+        clc  
+        retn
+
+; ----------------------------------------------------------------------------
+; rwc_decode_to_edi_32:
+; Reads and decodes 1 RWC v0.2 chunk into EDI.
+; ----------------------------------------------------------------------------
 rwc_decode_to_edi_32:
         pushad
         mov     [rwc_out_ptr], edi
 
-        ; 1. Read 8-byte RWC Chunk Header
+        ; 1. Read 8-byte Aligned RWC v0.2 Chunk Header
         mov     ebx, [filehandle]
         mov     ecx, rwc_io_buf
         mov     edx, 8
         mov     eax, 3                              ; sysread
         int     40h
-        jc      short .rwc_eof
+        jc      .rwc_eof
         cmp     eax, 8
-        jb      short .rwc_eof
+        jb      .rwc_eof
 
-        movzx   edx, word [rwc_io_buf]              ; PayloadLen
-        movzx   eax, word [rwc_io_buf + 3]          ; EncMLen
+        ; Single 32-bit aligned read:
+        ; EDX = PayloadLen @ 0x00, EAX = MidPayloadLen @ 0x02
+        mov     eax, [rwc_io_buf]
+        movzx   edx, ax
+        shr     eax, 16
         mov     [rwc_enc_m_len], eax
 
         cmp     edx, 1200
@@ -72,13 +287,13 @@ rwc_decode_to_edi_32:
         cmp     dword [rwc_src_channels], 1
         je      short .decode_mono
 
-        ; 3A. Decode Mid (1024 samples) -> Left slots at [rwc_out_ptr]
+; 3A. Stereo: Decode Mid (1024 samples) -> Left slots at [rwc_out_ptr]
         mov     esi, rwc_io_buf + 8
         mov     edi, [rwc_out_ptr]
         mov     dword [rwc_target_cnt], 1024
         call    rwc_decode_mid_32
 
-        ; 4A. Decode 4:1 Side (256 samples) -> rwc_side_buf
+        ; 4A. Stereo: Decode 4:1 Side (256 samples) -> rwc_side_buf
         mov     esi, rwc_io_buf + 8
         add     esi, [rwc_enc_m_len]
         mov     edi, rwc_side_buf
@@ -90,20 +305,29 @@ rwc_decode_to_edi_32:
         call    rwc_merge_side_4to1_32
         jmp     short .rwc_ok
 
+.rwc_eof:
+        popad
+        stc
+        retn
+
 .decode_mono:
         mov     esi, rwc_io_buf + 8
         mov     edi, [rwc_out_ptr]
         mov     dword [rwc_target_cnt], 2048
+        cmp     word [WAVE_NumChannels], 2
+        je      short .decode_mono_to_stereo
+        ; Native 1:1 Mono output (2048 samples = 4096 bytes) for SB16
+        call    rwc_decode_side_32
+        jmp     short .rwc_ok
+
+.decode_mono_to_stereo:
+        ; Expanded Mono->Stereo output (2048 frames = 8192 bytes) for AC'97
         call    rwc_decode_mono_32
 
 .rwc_ok:
+        inc     dword [rwc_cur_chunk]
         popad
         clc
-        retn
-
-.rwc_eof:
-        popad
-        stc
         retn
 
 ; ----------------------------------------------------------------------------
@@ -223,7 +447,7 @@ rwc_decode_to_edi_32:
 
         ; --- Mode 0: 0-bit (sh == 15) or 1-bit (4 bytes) ---
         cmp     ecx, 15
-        jne     short %%mode_1bit
+        jne     %%mode_1bit
 %%loop_0bit:
         xor     edx, edx
         RECONSTRUCT_V2_32
@@ -318,6 +542,7 @@ rwc_decode_to_edi_32:
         cmp     dword [rwc_sb_cnt], 0
         jnz     %%grp3_loop
         jmp     %%sb_loop
+
 %%mode_4bit:
         mov     [rwc_tmp_ptr], esi
         add     esi, 16
@@ -340,6 +565,7 @@ rwc_decode_to_edi_32:
         dec     dword [rwc_sb_cnt]
         jnz     %%loop_4bit
         jmp     %%sb_loop
+
 %%done:
         retn
 %endmacro
@@ -410,6 +636,7 @@ rwc_merge_side_4to1_32:
         MERGE_ONE_32 dword [rwc_s1_tmp]             ; s1
         MERGE_ONE_32 dword [rwc_s2_tmp]             ; s2
         MERGE_ONE_32 dword [rwc_s3_tmp]             ; s3
+
         dec     dword [rwc_rem_samples]
         jnz     .m4_loop
         retn
