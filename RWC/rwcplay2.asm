@@ -5,7 +5,7 @@
 ;
 ; 16/12/2026			    - play music from multiple rwc/wav files -
 ;
-; [ Last Modification: 19/12/2026 ] ; (RWC v0.2)
+; [ Last Modification: 22/12/2026 ] ; (RWC v0.2)
 ;
 ; Modified from CGAPLAY2.COM .wav player program by Erdogan Tan, 07/02/2025
 ;	        (cgaplay2.asm)
@@ -58,8 +58,11 @@
 ;LOADSIZE	equ 16384
 ENDOFFILE	equ 1		; flag for knowing end of file
 ; 27/11/2024
-dma_buffer_size equ 44100
-LOADSIZE	equ 22050
+;dma_buffer_size equ 44100
+;LOADSIZE	 equ 22050
+; 22/12/2026
+dma_buffer_size equ 32768
+LOADSIZE	equ 16384
 
 ; ------------------------------------------------------------
 
@@ -2191,25 +2194,29 @@ lights_off_8s_ok:
 	; 29/12/2024
 	cmp	byte [tLO],'2'
 	jne	short lights_8s_on_buff_1
+        ; 22/12/2026 - Google AI
 lights_8s_on_buff_2:
-	; 01/01/2025
-	;mov	dx, [WAV_BUFFER2]
-	; 02/01/2025
 	mov	dx, wav_buffer2
+        cmp     byte [is_rwc], 1
+        jne     short lights_8s_on
+        mov     dx, dma_buffer + 16384
 	jmp	short lights_8s_on
 lights_8s_on_buff_1:
-	; 01/01/2025
-	;mov	dx, [WAV_BUFFER1]
-	; 02/01/2025
 	mov	dx, wav_buffer1
 lights_8s_on:
 	cmp	[pbuf_s], dx
 	jne	short lights_8s_on_2
 	mov	bx, [wpoints_dif]
 	mov	si, [pbuf_o]
-	;mov	cx, [buffersize] ; samples
-	;; 01/01/2025
-	;shl	cx, 1  ; bytes
+        cmp     byte [is_rwc], 1
+        jne     short .uwp8s_wav
+        mov     cx, 16384 - 640
+        add     si, bx
+        jc      short lights_8s_on_1
+        cmp     si, cx
+        jna     short lights_8s_on_3
+        jmp     short lights_8s_on_1
+.uwp8s_wav:
 	; 02/01/2025
 	mov	cx, LOADSIZE
 	sub	cx, bx ; sub cx, [wpoints_dif]
@@ -2307,25 +2314,29 @@ lights_off_8m_ok:
 	; 29/12/2024
 	cmp	byte [tLO],'2'
 	jne	short lights_8m_on_buff_1
+        ; 22/12/2026 - Google AI
 lights_8m_on_buff_2:
-	; 01/01/2025
-	;mov	dx, [WAV_BUFFER2]
-	; 02/01/2025
 	mov	dx, wav_buffer2
+        cmp     byte [is_rwc], 1
+        jne     short lights_8m_on
+        mov     dx, dma_buffer + 16384
 	jmp	short lights_8m_on
 lights_8m_on_buff_1:
-	; 01/01/2025
-	;mov	dx, [WAV_BUFFER1]
-	; 02/01/2025
 	mov	dx, wav_buffer1
 lights_8m_on:
 	cmp	[pbuf_s], dx
 	jne	short lights_8m_on_2
 	mov	bx, [wpoints_dif]
 	mov	si, [pbuf_o]
-	;mov	cx, [buffersize] ; samples
-	;; 01/01/2025
-	;shl	cx, 1  ; bytes
+        cmp     byte [is_rwc], 1
+        jne     short .uwp8m_wav
+        mov     cx, 16384 - 320
+        add     si, bx
+        jc      short lights_8m_on_1
+        cmp     si, cx
+        jna     short lights_8m_on_3
+        jmp     short lights_8m_on_1
+.uwp8m_wav:
 	; 02/01/2025
 	mov	cx, LOADSIZE
 	sub	cx, bx ; sub cx, [wpoints_dif]
@@ -3500,31 +3511,28 @@ is_rwc:           resb 1
 ;                 resb 1
 
 ; 18/12/2026 - RWC v0.2
-
-rwc_src_channels: resb 1
-rwc_cur_sm:       resb 1
-rwc_cur_sh:       resb 1
-rwc_sb_left:      resb 1
-rwc_sb_cnt:       resb 1
-rwc_bit_idx:      resb 1
-rwc_v24_lo:       resb 1
-rwc_target_cnt:   resw 1
-rwc_rem_samples:  resw 1
-rwc_tmp_ptr:      resw 1
-rwc_enc_m_len:    resw 1
-rwc_out_off:      resw 1
-;rwc_side_buf:    resw 256
-;rwc_io_buf:      resb 1216
-
-; 19/12/2026
-
+; 22/12/2026
+rwc_src_channels:    resb 1
+rwc_src_bits:        resb 1
+rwc_cur_sm:          resb 1
+rwc_cur_sh:          resb 1
+rwc_sb_left:         resb 1
+rwc_sb_cnt:          resb 1
+rwc_bit_idx:         resb 1
+rwc_v24_lo:          resb 1
+rwc_target_cnt:      resw 1
+rwc_rem_samples:     resw 1
+rwc_tmp_ptr:         resw 1
+rwc_enc_m_len:       resw 1
+rwc_out_off:         resw 1
 rwc_seek_entries:    resw 1
 rwc_seek_step:       resw 1
 rwc_prev_plen:       resw 1
 rwc_first_chunk_off: resd 1
 
-rwc_side_buf:    resw 256
-rwc_io_buf:      resb 1216
+rwc_side_buf:        resw 512
+rwc_io_buf:          resb 2600
+rwc_pcm16_tmp:       resb 8192
 
 ; ------------------------
 

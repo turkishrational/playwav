@@ -5,7 +5,7 @@
 ;
 ; 16/12/2026			    - play music from multiple rwc/wav files -
 ;
-; [ Last Modification: 19/12/2026 ]  ; (RWC v0.2)
+; [ Last Modification: 22/12/2026 ]  ; (RWC v0.2)
 ;
 ; Modified from CGAPLAY2.PRG .wav player program by Erdogan Tan, 05/02/2025
 ;	        (cgaplay2.s)
@@ -3226,32 +3226,36 @@ is_rwc:           resd 1
 ;rwc_io_buf:      resb 4608
 
 ; 18/12/2026 - RWC v0.2
-; 19/12/2026
-rwc_src_channels: resd 1
-rwc_total_chunks: resd 1
-rwc_seek_entries: resd 1
-rwc_seek_step:    resd 1
-rwc_first_chunk:  resd 1
-rwc_step_chunks:  resd 1
-rwc_cur_chunk:    resd 1
-rwc_enc_m_len:    resd 1
-rwc_out_ptr:      resd 1
-rwc_target_cnt:   resd 1
-rwc_rem_samples:  resd 1
-rwc_sb_left:      resd 1
-rwc_sb_cnt:       resd 1
-rwc_cur_sh:       resd 1
-rwc_cur_sm:       resd 1
-rwc_bit_buf:      resd 1
-rwc_bit_buf2:     resd 1
-rwc_bit_idx:      resd 1
-rwc_tmp_ptr:      resd 1
-rwc_grp_cnt:      resd 1
-rwc_s1_tmp:       resd 1
-rwc_s2_tmp:       resd 1
-rwc_s3_tmp:       resd 1
-rwc_side_buf:     resw 256
-rwc_io_buf:       resb 1216
+; 22/12/2026
+rwc_src_channels:    resd 1
+rwc_src_bits:        resd 1
+rwc_out_chunk_bytes: resd 1
+rwc_total_chunks:    resd 1
+rwc_seek_entries:    resd 1
+rwc_seek_step:       resd 1
+rwc_first_chunk:     resd 1
+rwc_step_chunks:     resd 1
+rwc_cur_chunk:       resd 1
+rwc_enc_m_len:       resd 1
+rwc_out_ptr:         resd 1
+rwc_dst_ptr:         resd 1
+rwc_target_cnt:      resd 1
+rwc_rem_samples:     resd 1
+rwc_sb_left:         resd 1
+rwc_sb_cnt:          resd 1
+rwc_cur_sh:          resd 1
+rwc_cur_sm:          resd 1
+rwc_bit_buf:         resd 1
+rwc_bit_buf2:        resd 1
+rwc_bit_idx:         resd 1
+rwc_tmp_ptr:         resd 1
+rwc_grp_cnt:         resd 1
+rwc_s1_tmp:          resd 1
+rwc_s2_tmp:          resd 1
+rwc_s3_tmp:          resd 1
+rwc_side_buf:        resw 512
+rwc_io_buf:          resb 2600
+rwc_pcm16_tmp:       resb 8192
 
 ; ------------------------------------
 

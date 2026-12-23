@@ -1,23 +1,21 @@
 ; ****************************************************************************
 ; rwc_dec.asm - Bit-Exact Inline 32-bit Decoder for RWC v0.2 (AC'97 / 386+)
 ; ----------------------------------------------------------------------------
+; Supports both 16-bit and 8-bit (BitsPerSample = 16 or 8) Mono/Stereo RWC.
 ; Pure 16-bit addressing ([SI], [BX], [ES:DI]) with 32-bit ALU arithmetic.
 ; Zero MUL, DIV, or FPU instructions.
-; Decodes 1 RWC v0.2 chunk into 4,096 bytes at ES:DI.
 ;
 ; Concept & Architecture : Erdogan Tan
 ; Algorithm & Code       : Google Gemini (Google AI)
-; Date                   : December 19, 2026
+; Date                   : December 22, 2026
 ; License                : Free / Public Domain
 ; ****************************************************************************
-
-; 19/12/2026 
 
 getRWCParameters:
         mov     byte [is_rwc], 1
 
         ; SeekTableEntries @ 0x14 (u16), SeekStepChunks @ 0x16 (u16)
-        ; WAVE_AudioFormat (+20) yazilmadan ONCE okunmalidir!
+        ; MUST be read BEFORE writing WAVE_AudioFormat (+20)!
         movzx   eax, word [WAVFILEHEADERbuff + 20]
         mov     [rwc_seek_entries], ax
         mov     dx, [WAVFILEHEADERbuff + 22]
@@ -42,13 +40,20 @@ getRWCParameters:
         mov     [rwc_src_channels], al
         mov     word [WAVE_NumChannels], 2
         mov     al, [WAVFILEHEADERbuff + 5]
-        mov     [WAVE_BitsPerSample], ax
+        mov     [rwc_src_bits], al
+        mov     word [WAVE_BitsPerSample], 16
         mov     ax, [WAVFILEHEADERbuff + 6]
         mov     [WAVE_SampleRate], ax
         mov     word [WAVE_BlockAlign], 4
 
+        ; Scale OrigDataBytes to AC'97 16-bit Stereo output bytes:
+        ; 16-bit Stereo -> 1x, 16-bit Mono -> 2x, 8-bit Stereo -> 2x, 8-bit Mono -> 4x
         mov     eax, [WAVFILEHEADERbuff + 16]
         cmp     byte [rwc_src_channels], 1
+        jne     short .chk_src8
+        shl     eax, 1
+.chk_src8:
+        cmp     byte [rwc_src_bits], 8
         jne     short .set_orig
         shl     eax, 1
 .set_orig:
@@ -78,7 +83,7 @@ rwc_decode_to_es_di:
         mov     ax, [rwc_io_buf + 4]
         mov     [rwc_prev_plen], ax
 
-        cmp     cx, 1200
+        cmp     cx, 2500
         ja      short .rwc_eof
 
         ; 2. Read compressed payload
@@ -89,16 +94,20 @@ rwc_decode_to_es_di:
         cmp     ax, cx
         jb      short .rwc_eof
 
-        cmp     byte [rwc_src_channels], 1
-        je      short .decode_mono
+        cmp     byte [rwc_src_bits], 8
+        je      short .decode_8bit
 
-        ; 3A. Decode Mid (1024 samples) -> ES:[rwc_out_off]
+        ; === 16-BIT RWC SOURCE ===
+        cmp     byte [rwc_src_channels], 1
+        je      short .decode_mono_16
+
+        ; 3A. 16-bit Stereo: Decode Mid (1024) -> ES:[rwc_out_off]
         mov     si, rwc_io_buf + 8
         mov     di, [rwc_out_off]
         mov     word [rwc_target_cnt], 1024
         call    rwc_decode_mid_es32
 
-        ; 4A. Decode Side 4:1 (256 samples) -> DS:rwc_side_buf
+        ; 4A. 16-bit Stereo: Decode Side 4:1 (256) -> DS:rwc_side_buf
         mov     si, rwc_io_buf + 8
         add     si, [rwc_enc_m_len]
         mov     di, rwc_side_buf
@@ -107,29 +116,60 @@ rwc_decode_to_es_di:
 
         ; 5A. Merge Side 4:1 -> ES:[rwc_out_off] (4096 bytes written)
         mov     di, [rwc_out_off]
+        mov     word [rwc_rem_samples], 256
         call    rwc_merge_side_es32
         mov     word [rwc_last_pcm_bytes], 4096
         jmp     short .rwc_ok
-
-.decode_mono:
-        ; Mono: 2048 samples duplicated to Stereo L+R = 8192 bytes!
-        mov     si, rwc_io_buf + 8
-        mov     di, [rwc_out_off]
-        mov     word [rwc_target_cnt], 2048
-        call    rwc_decode_mono_es32
-        mov     word [rwc_last_pcm_bytes], 8192
-
-.rwc_ok:
-        popad
-        clc
-        retn
 
 .rwc_eof:
         popad
         stc
         retn
 
-; 18/12/2026
+.decode_mono_16:
+        ; 16-bit Mono: 2048 samples duplicated to Stereo L+R = 8192 bytes
+        mov     si, rwc_io_buf + 8
+        mov     di, [rwc_out_off]
+        mov     word [rwc_target_cnt], 2048
+        call    rwc_decode_mono_es32
+        mov     word [rwc_last_pcm_bytes], 8192
+        jmp     short .rwc_ok
+
+        ; === 8-BIT RWC SOURCE (Expanded directly to 16-bit Stereo for AC'97) ===
+.decode_8bit:
+        cmp     byte [rwc_src_channels], 1
+        je      short .decode_mono_8
+
+        ; 8-bit Stereo: 2048 Mid + 512 Side -> 8192 bytes 16-bit Stereo PCM
+        mov     si, rwc_io_buf + 8
+        mov     di, [rwc_out_off]
+        mov     word [rwc_target_cnt], 2048
+        call    rwc_decode_mid_es32
+
+        mov     si, rwc_io_buf + 8
+        add     si, [rwc_enc_m_len]
+        mov     di, rwc_side_buf
+        mov     word [rwc_target_cnt], 512
+        call    rwc_decode_side_ds32
+
+        mov     di, [rwc_out_off]
+        mov     word [rwc_rem_samples], 512
+        call    rwc_merge_side_es32
+        mov     word [rwc_last_pcm_bytes], 8192
+        jmp     short .rwc_ok
+
+.decode_mono_8:
+        ; 8-bit Mono: 4096 samples duplicated to Stereo L+R = 16384 bytes
+        mov     si, rwc_io_buf + 8
+        mov     di, [rwc_out_off]
+        mov     word [rwc_target_cnt], 4096
+        call    rwc_decode_mono_es32
+        mov     word [rwc_last_pcm_bytes], 16384
+
+.rwc_ok:
+        popad
+        clc
+        retn
 
 ; ----------------------------------------------------------------------------
 ; Macro: 32-bit Signed 4-Mode Slope Prediction & Reconstruction
@@ -258,7 +298,7 @@ rwc_decode_to_es_di:
         jmp     %%sb_loop
 
 %%mode_1bit:
-        mov     eax, [si]                           ; Read 4 bytes (16-bit SI offset)
+        mov     eax, [si]
         bswap   eax
         add     si, 4
         mov     [rwc_bit_buf], eax
@@ -305,8 +345,6 @@ rwc_decode_to_es_di:
         jmp     %%sb_loop
 
 %%mode_3bit:
-        ; 12 bytes = 4 groups of 3 bytes (8 samples per 24-bit group)
-        ; Uses 16-bit SI directly without touching EBX (prev1)
         mov     word [rwc_grp_left], 4
 %%grp3_loop:
         movzx   edx, byte [si]
@@ -343,7 +381,6 @@ rwc_decode_to_es_di:
         jmp     %%sb_loop
 
 %%mode_4bit:
-        ; 16 bytes = 32 nibbles, read sequentially with 16-bit SI
         mov     byte [rwc_bit_idx], 0
 %%loop_4bit:
         test    byte [rwc_bit_idx], 1
@@ -378,10 +415,6 @@ rwc_decode_side_ds32:
 rwc_decode_mono_es32:
         DECODE_CHANNEL_ES32 2
 
-; ----------------------------------------------------------------------------
-; rwc_merge_side_es32:
-; Interpolates 256 Side samples in [rwc_side_buf] -> 1024 and merges at ES:[DI]
-; ----------------------------------------------------------------------------
 %macro MERGE_ONE_ES32 1
         mov     edx, %1
         sar     edx, 1
@@ -414,7 +447,6 @@ rwc_decode_mono_es32:
 
 rwc_merge_side_es32:
         mov     si, rwc_side_buf
-        mov     word [rwc_rem_samples], 256
 .m4_loop:
         movsx   ebx, word [si]
         add     si, 2

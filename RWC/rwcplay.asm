@@ -5,7 +5,7 @@
 ;
 ; 16/12/2026			    - play music from multiple rwc/wav files -
 ;
-; [ Last Modification: 19/12/2026 ]  ; (RWC v0.2)
+; [ Last Modification: 22/12/2026 ]  ; (RWC v0.2)
 ;
 ; Modified from CGAPLAY.COM .wav player program by Erdogan Tan, 04/02/2025
 ;	        (cgaplay.asm)
@@ -5963,11 +5963,13 @@ load_rwc_22khz_nonvra:
         call    rwc_decode_to_es_di
         pop     es                      ; ES = DMA buffer segmenti
         jc      lff22_eof
-        mov     word [count], 16384
-        mov     si, temp_buffer + 24576
-        xor     di, di
-        mov     cx, 4096                ; 4096 stereo örnek -> 37/17 interpolasyon
-        jmp     lff22s2_8               ; Mevcut 22kHz->48kHz rutininize doğrudan atla!
+        ; 22/12/2026
+	mov	ax, [rwc_last_pcm_bytes]
+	mov	[count], ax
+	mov	si, temp_buffer + 24576
+	xor	di, di
+	shr	ax, 2                   ; 1024 (16-bit) or 2048 (8-bit) stereo frames
+	jmp	lff22s2_8
 
 load_rwc_44khz_nonvra:
         test    byte [flags], ENDOFFILE
@@ -5982,11 +5984,13 @@ load_rwc_44khz_nonvra:
         call    rwc_decode_to_es_di
         pop     es
         jc      lff44_eof
-        mov     word [count], 16384
-        mov     si, temp_buffer + 24576
-        xor     di, di
-        mov     cx, 4096                ; 4096 stereo örnek -> 25/23 interpolasyon
-        jmp     lff44s2_8               ; Mevcut 44kHz->48kHz rutininize doğrudan atla!
+        ; 22/12/2026
+	mov	ax, [rwc_last_pcm_bytes]
+	mov	[count], ax
+	mov	si, temp_buffer + 24576
+	xor	di, di
+	shr	ax, 2                   ; 1024 (16-bit) or 2048 (8-bit) stereo frames
+	jmp	lff44s2_8
 
 ; ----------------------------------------------------------------------------
 
@@ -6673,27 +6677,32 @@ _fnl_ok:
 	mov	bp, 5
 	call	PrintNumber
 
-	;; Print BitRate
-	;mov	dh, 9
-	;mov	dl, 57
-	; 01/01/2025 (cgaplay.asm, video mode 13h)
+        ; 22/12/2026 - Google AI
+        ;; Print BitRate
 	mov	dh, 7
 	mov	dl, 31
 	call	setCursorPosition
 
 	mov	ax, [WAVE_BitsPerSample]
+	cmp	byte [is_rwc], 1
+	jne	short .ufi_bits_ok
+	xor	ah, ah
+	mov	al, [rwc_src_bits]
+.ufi_bits_ok:
 	mov	bp, 2
 	call	PrintNumber
 
 	;; Print Channel Number
-	;mov	dh, 10
-	;mov	dl, 57
-	; 01/01/2025 (cgaplay.asm, video mode 13h)
 	mov	dh, 8
 	mov	dl, 31
 	call	setCursorPosition
 
 	mov	ax, [WAVE_NumChannels]
+	cmp	byte [is_rwc], 1
+	jne	short .ufi_ch_ok
+	xor	ah, ah
+	mov	al, [rwc_src_channels]
+.ufi_ch_ok:
 	mov	bp, 1
 	call	PrintNumber
 
@@ -7570,6 +7579,8 @@ timerticks:
 ;  16/12/2026 - Google AI
 ; --------------------------
 
+                  resb 1  ; 22/12/2026
+
 ; --- RWC Decoder Variables ---
 is_rwc:           resb 1
 
@@ -7592,6 +7603,7 @@ is_rwc:           resb 1
 ; 18/12/2026 - RWC v0.2
 
 rwc_src_channels: resb 1
+rwc_src_bits:     resb 1  ; 22/12/2026
 rwc_cur_sm:       resb 1
 rwc_cur_sh:       resb 1
 rwc_sb_left:      resb 1
@@ -7619,8 +7631,8 @@ rwc_bit_buf2:     resd 1
 rwc_s1_tmp:       resd 1
 rwc_s2_tmp:       resd 1
 rwc_s3_tmp:       resd 1
-rwc_side_buf:     resw 256
-;rwc_io_buf:      resb 1216
+; 22/12/2026
+rwc_side_buf:     resw 512
 
 ; --------------------------
 

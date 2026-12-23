@@ -1,17 +1,15 @@
 ; ****************************************************************************
 ; rwcdec16.asm - Pure 16-bit (8086/80286/80386+) Decoder for RWC v0.2 Format
 ; ----------------------------------------------------------------------------
+; Supports both 16-bit and 8-bit (BitsPerSample = 16 or 8) Mono/Stereo RWC.
 ; Zero 32-bit registers, zero MUL/DIV/FPU instructions.
-; Decodes 1 RWC v0.2 chunk into 4,096 bytes (1024 stereo or 2048 mono 16-bit
-; PCM samples) directly at ES:DI.
+; Decodes 1 RWC v0.2 chunk into 4,096 bytes of PCM directly at ES:DI.
 ;
 ; Concept & Architecture : Erdogan Tan
 ; Algorithm & Code       : Google Gemini (Google AI)
-; Date                   : December 19, 2026
+; Date                   : December 22, 2026
 ; License                : Free / Public Domain
 ; ****************************************************************************
-
-; 19/12/2026
 
 ; ----------------------------------------------------------------------------
 ; getRWCParameters: Parses 32-byte RWC v0.2 header in WAVFILEHEADERbuff
@@ -20,7 +18,7 @@ getRWCParameters:
         mov     byte [is_rwc], 1
 
         ; SeekTableEntries @ 0x14 (u16), SeekStepChunks @ 0x16 (u16)
-        ; WAVE_AudioFormat (+20) yazilmadan ONCE okunmalidir!
+        ; MUST be read BEFORE writing WAVE_AudioFormat (+20)!
         mov     ax, [WAVFILEHEADERbuff + 20]
         mov     [rwc_seek_entries], ax
         mov     dx, [WAVFILEHEADERbuff + 22]
@@ -49,15 +47,19 @@ getRWCParameters:
         xor     ax, ax
         mov     al, [WAVFILEHEADERbuff + 4]     ; Channels (1 = Mono, 2 = Stereo)
         mov     [rwc_src_channels], al
-        mov     [WAVE_NumChannels], ax          ; Native Mono (1) or Stereo (2) for SB16!
-        mov     al, [WAVFILEHEADERbuff + 5]     ; BitsPerSample (16)
+        mov     [WAVE_NumChannels], ax          ; Native Mono (1) or Stereo (2) for SB16
+        mov     al, [WAVFILEHEADERbuff + 5]     ; BitsPerSample (8 or 16)
+        mov     [rwc_src_bits], al
         mov     [WAVE_BitsPerSample], ax
         mov     ax, [WAVFILEHEADERbuff + 6]     ; SampleRate
         mov     [WAVE_SampleRate], ax
 
-        ; BlockAlign = Channels * 2 (2 for Mono, 4 for Stereo)
+        ; BlockAlign = Channels * (Bits / 8)
         mov     ax, [WAVE_NumChannels]
+        cmp     byte [rwc_src_bits], 16
+        jne     short .ba8
         shl     ax, 1
+.ba8:
         mov     [WAVE_BlockAlign], ax
 
         ; OrigDataBytes (exact PCM payload size)
@@ -70,8 +72,8 @@ getRWCParameters:
 
 ; ----------------------------------------------------------------------------
 ; rwc_decode_to_es_di:
-; Reads 1 RWC v0.2 chunk from [filehandle] and writes 4,096 bytes of 16-bit
-; PCM samples directly to ES:DI (Pure 8086/286 registers).
+; Reads 1 RWC v0.2 chunk from [filehandle] and writes 4,096 bytes of PCM
+; (16-bit signed or 8-bit unsigned) directly to ES:DI.
 ; ----------------------------------------------------------------------------
 rwc_decode_to_es_di:
         push    bp
@@ -82,61 +84,115 @@ rwc_decode_to_es_di:
         push    di
         mov     [rwc_out_off], di
 
-        ; 1. Read 8-byte aligned RWC Chunk Header:
-        ;    0x00: PayloadLen (u16), 0x02: MidPayloadLen (u16),
-        ;    0x04: PrevPayloadLen (u16), 0x06: Reserved (u8), 0x07: Profile (u8)
+        ; 1. Read 8-byte aligned RWC Chunk Header
         mov     bx, [filehandle]
         mov     dx, rwc_io_buf
         mov     cx, 8
         mov     ah, 3Fh
         int     21h
-        jc      short .rwc_eof
+        jc      .rwc_eof
         cmp     ax, 8
-        jb      short .rwc_eof
+        jb      .rwc_eof
 
-        mov     cx, [rwc_io_buf]        ; PayloadLen @ 0x00
-        mov     ax, [rwc_io_buf + 2]    ; MidPayloadLen @ 0x02 (aligned!)
+        mov     cx, [rwc_io_buf]                ; PayloadLen @ 0x00
+        mov     ax, [rwc_io_buf + 2]            ; MidPayloadLen @ 0x02
         mov     [rwc_enc_m_len], ax
-        mov     ax, [rwc_io_buf + 4]    ; PrevPayloadLen @ 0x04 (aligned!)
+        mov     ax, [rwc_io_buf + 4]            ; PrevPayloadLen @ 0x04
         mov     [rwc_prev_plen], ax
 
-        mov     ax, 1200                ; Max v0.2 chunk payload < 1200 bytes
+        mov     ax, 2500                        ; Max v0.2 chunk payload < 2500 bytes (supports 8-bit)
         cmp     ax, cx
-        jb      short .rwc_eof
+        jb      .rwc_eof
 
         ; 2. Read compressed payload into rwc_io_buf + 8
         mov     dx, rwc_io_buf + 8
         mov     ah, 3Fh
         int     21h
-        jc      short .rwc_eof
+        jc      .rwc_eof
         cmp     ax, cx
-        jb      short .rwc_eof
+        jb      .rwc_eof
 
+        cmp     byte [rwc_src_bits], 8
+        je      short .decode_8bit
+
+        ; === 16-BIT RWC SOURCE ===
         cmp     byte [rwc_src_channels], 1
-        je      short .decode_mono
+        je      short .decode_mono_16
 
-        ; 3A. Stereo: Decode Mid channel (1024 samples) -> Left slots at ES:[DI]
+        ; 3A. 16-bit Stereo: Decode Mid (1024) -> ES:[DI]
         mov     si, rwc_io_buf + 8
         mov     di, [rwc_out_off]
         mov     word [rwc_target_cnt], 1024
         call    rwc_decode_mid_16
 
-        ; 4A. Stereo: Decode 4:1 Side channel (256 samples) -> rwc_side_buf (512 bytes)
+        ; 4A. 16-bit Stereo: Decode Side (256) -> DS:rwc_side_buf
         mov     si, rwc_io_buf + 8
         add     si, [rwc_enc_m_len]
         call    rwc_decode_side_sub_16
 
-        ; 5A. Interpolate 256 Side samples -> 1024 & merge (L, R) in-place at ES:[DI]
+        ; 5A. Interpolate 256 -> 1024 & merge (L, R) at ES:[DI]
         mov     di, [rwc_out_off]
+        mov     word [rwc_rem_samples], 256
         call    rwc_merge_side_4to1_16
         jmp     short .rwc_ok
 
-.decode_mono:
-        ; 3B. Mono: Decode 2048 samples -> contiguous 16-bit PCM at ES:[DI] (4096 bytes)
+.decode_mono_16:
         mov     si, rwc_io_buf + 8
         mov     di, [rwc_out_off]
         mov     word [rwc_target_cnt], 2048
         call    rwc_decode_mono_16
+        jmp     short .rwc_ok
+
+        ; === 8-BIT RWC SOURCE (Decode in DS:rwc_pcm16_tmp, pack 4096 u8 -> ES:DI) ===
+.decode_8bit:
+        push    es
+        push    ds
+        pop     es                              ; Temporarily set ES = DS for rwc_pcm16_tmp
+
+        cmp     byte [rwc_src_channels], 1
+        je      short .decode_mono_8
+
+        ; 8-bit Stereo: Decode Mid (2048) -> DS:rwc_pcm16_tmp
+        mov     si, rwc_io_buf + 8
+        mov     di, rwc_pcm16_tmp
+        mov     word [rwc_target_cnt], 2048
+        call    rwc_decode_mid_16
+
+        ; Decode Side (512) -> DS:rwc_side_buf
+        mov     si, rwc_io_buf + 8
+        add     si, [rwc_enc_m_len]
+        call    rwc_decode_side_sub_16_8b
+
+        ; Merge 512 -> 2048 frames (4096 int16 samples) in DS:rwc_pcm16_tmp
+        mov     di, rwc_pcm16_tmp
+        mov     word [rwc_rem_samples], 512
+        call    rwc_merge_side_4to1_16
+        jmp     short .pack_8bit_out
+
+.decode_mono_8:
+        ; 8-bit Mono: Decode 4096 samples -> DS:rwc_pcm16_tmp
+        mov     si, rwc_io_buf + 8
+        mov     di, rwc_pcm16_tmp
+        mov     word [rwc_target_cnt], 4096
+        call    rwc_decode_mono_16
+
+.pack_8bit_out:
+        pop     es                              ; Restore target ES (DMA buffer segment)
+        mov     si, rwc_pcm16_tmp
+        mov     di, [rwc_out_off]
+        mov     cx, 4096
+.p8_loop:
+        lodsw
+        add     ax, 128
+        jno     short .p8_no_ovf
+        mov     ax, 7FFFh
+        js      short .p8_no_ovf
+        mov     ax, 8000h
+.p8_no_ovf:
+        mov     al, ah
+        add     al, 80h
+        stosb
+        loop    .p8_loop
 
 .rwc_ok:
         pop     di
@@ -160,38 +216,31 @@ rwc_decode_to_es_di:
 
 ; ----------------------------------------------------------------------------
 ; Macro: Bit-Exact Signed 16-bit 4-Mode Adaptive Slope Prediction
-; Input : BX = prev1 (signed -32768..+32767), BP = prev2 (signed)
-; Output: BP = clamped signed prediction (-32768..+32767)
 ; ----------------------------------------------------------------------------
 %macro PREDICT_V2_S16 0
         mov     al, [rwc_cur_sm]
         or      al, al
         jnz     short %%not_sm0
-        mov     bp, bx                  ; sm 0: pred = prev1
+        mov     bp, bx
         jmp     short %%p_done
 %%not_sm0:
-        ; Compute diff = prev1 - prev2 safely without 16-bit overflow
-        ; When prev1 and prev2 have opposite signs, diff can reach +/-65535
         mov     ax, bx
-        sub     ax, bp                  ; AX = low 16 bits of (prev1 - prev2)
+        sub     ax, bp
         jno     short %%diff_no_ovf
-        ; Overflow occurred: shift right by 1 with carry-in from opposite sign!
-        ; If OF=1 and SF=1 (wrapped positive->negative, true diff > +32767), CF=0 -> RCR gives +16384..+32767
-        ; If OF=1 and SF=0 (wrapped negative->positive, true diff < -32768), CF=1 -> RCR gives -32768..-16385
         js      short %%ovf_pos
         stc
         jmp     short %%ovf_rcr
 %%ovf_pos:
         clc
 %%ovf_rcr:
-        rcr     ax, 1                   ; AX = (prev1 - prev2) >> 1 (exact!)
+        rcr     ax, 1
         cmp     byte [rwc_cur_sm], 2
-        je      short %%add_slope       ; sm 2 already is diff >> 1!
+        je      short %%add_slope
         ja      short %%ovf_sm3
-        sar     ax, 1                   ; sm 1: (diff >> 1) >> 1 = diff >> 2
+        sar     ax, 1
         jmp     short %%add_slope
 %%ovf_sm3:
-        mov     cx, ax                  ; sm 3: (diff >> 1) + (diff >> 2)
+        mov     cx, ax
         sar     cx, 1
         add     ax, cx
         jmp     short %%add_slope
@@ -200,35 +249,31 @@ rwc_decode_to_es_di:
         cmp     byte [rwc_cur_sm], 2
         je      short %%sm2
         ja      short %%sm3
-        sar     ax, 1                   ; sm 1: diff >> 2
+        sar     ax, 1
         sar     ax, 1
         jmp     short %%add_slope
 %%sm2:
-        sar     ax, 1                   ; sm 2: diff >> 1
+        sar     ax, 1
         jmp     short %%add_slope
 %%sm3:
-        mov     cx, ax                  ; sm 3: diff - (diff >> 2)
+        mov     cx, ax
         sar     cx, 1
         sar     cx, 1
         sub     ax, cx
 
 %%add_slope:
-        add     ax, bx                  ; pred = prev1 + slope
+        add     ax, bx
         jno     short %%p_set
-        mov     ax, 7FFFh               ; Saturate +32767
+        mov     ax, 7FFFh
         js      short %%p_set
-        mov     ax, 8000h               ; Saturate -32768
+        mov     ax, 8000h
 %%p_set:
         mov     bp, ax
 %%p_done:
 %endmacro
 
-; ----------------------------------------------------------------------------
-; Macro: Apply Signed Error (AL) to Signed Prediction (BP) with [rwc_cur_sh]
-; Output: AX = saturated signed sample (-32768..+32767)
-; ----------------------------------------------------------------------------
 %macro APPLY_ERR_V2_S16 0
-        cbw                             ; AX = signed q (-8..+7)
+        cbw
         mov     cl, [rwc_cur_sh]
         or      ax, ax
         jz      short %%ae_zero
@@ -252,7 +297,7 @@ rwc_decode_to_es_di:
         dec     cl
         jnz     short %%ae_neg_shl
 %%ae_add:
-        add     ax, bp                  ; pred + (q << sh)
+        add     ax, bp
         jno     short %%ae_done
         mov     ax, 7FFFh
         js      short %%ae_done
@@ -269,12 +314,6 @@ rwc_decode_to_es_di:
 %%ae_done:
 %endmacro
 
-; ----------------------------------------------------------------------------
-; Macro: Output one decoded signed sample (AX) to destination mode
-; Mode 0: ES:[DI] (stride 4, Stereo Mid slot)
-; Mode 1: [DI] (stride 2, DS:rwc_side_buf)
-; Mode 2: ES:[DI] (stride 2, Native Mono PCM)
-; ----------------------------------------------------------------------------
 %macro EMIT_SAMPLE_16 1
         mov     bp, bx
         mov     bx, ax
@@ -290,11 +329,8 @@ rwc_decode_to_es_di:
 %endif
 %endmacro
 
-; ----------------------------------------------------------------------------
-; Macro: Core v0.2 Channel Decoder Loop (Instantiated for Mid, Side, Mono)
-; ----------------------------------------------------------------------------
 %macro DECODE_CHANNEL_BODY_16 1
-        lodsw                           ; s0 (signed)
+        lodsw
 %if %1 == 0
         mov     [es:di], ax
         add     di, 4
@@ -305,9 +341,9 @@ rwc_decode_to_es_di:
         mov     [es:di], ax
         add     di, 2
 %endif
-        mov     bp, ax                  ; BP = prev2 (signed)
+        mov     bp, ax
 
-        lodsw                           ; s1 (signed)
+        lodsw
 %if %1 == 0
         mov     [es:di], ax
         add     di, 4
@@ -318,12 +354,12 @@ rwc_decode_to_es_di:
         mov     [es:di], ax
         add     di, 2
 %endif
-        mov     bx, ax                  ; BX = prev1 (signed)
+        mov     bx, ax
 
         xor     ax, ax
-        lodsb                           ; sb_count
+        lodsb
         mov     [rwc_sb_left], al
-        inc     si                      ; skip reserved byte
+        inc     si
 
         mov     ax, [rwc_target_cnt]
         sub     ax, 2
@@ -333,7 +369,7 @@ rwc_decode_to_es_di:
         cmp     byte [rwc_sb_left], 0
         je      %%ch_done
         dec     byte [rwc_sb_left]
-        lodsb                           ; ctrl = [bmode:2][sm:2][sh:4]
+        lodsb
         mov     ah, al
         and     al, 0Fh
         mov     [rwc_cur_sh], al
@@ -347,7 +383,7 @@ rwc_decode_to_es_di:
         mov     al, ah
         rol     al, 1
         rol     al, 1
-        and     al, 03h                 ; AL = bmode (0..3)
+        and     al, 03h
         mov     cx, 32
         cmp     word [rwc_rem_samples], 32
         jnb     short %%cnt_ok
@@ -362,7 +398,6 @@ rwc_decode_to_es_di:
         cmp     al, 3
         je      %%mode_4bit
 
-        ; --- Mode 0: Either 0-bit (sh == 15) or 1-bit (4 bytes) ---
         cmp     byte [rwc_cur_sh], 15
         jne     short %%mode_1bit
 %%loop_0bit:
@@ -531,36 +566,31 @@ rwc_decode_side_sub_16:
         mov     di, rwc_side_buf
         mov     word [rwc_target_cnt], 256
         DECODE_CHANNEL_BODY_16 1
+rwc_decode_side_sub_16_8b:
+        mov     di, rwc_side_buf
+        mov     word [rwc_target_cnt], 512
+        DECODE_CHANNEL_BODY_16 1
 rwc_decode_mono_16:
         DECODE_CHANNEL_BODY_16 2
 
-; 18/12/2026
-
-; ----------------------------------------------------------------------------
-; rwc_merge_side_4to1_16:
-; Interpolates 256 Side samples in [rwc_side_buf] -> 1024 samples and merges
-; with Mid samples at ES:[DI] in-place.
-; ----------------------------------------------------------------------------
-
 %macro MERGE_ONE_LR_16 1
-        ; %1 = register holding signed Side sample (AX, BX, CX, or DX)
         mov     ax, %1
-        sar     ax, 1                   ; hs = S >> 1
-        mov     bp, [es:di]             ; BP = signed M
+        sar     ax, 1
+        mov     bp, [es:di]
         push    ax
         add     ax, bp
         jno     short %%l_ok
-        mov     ax, 7FFFh               ; Positive overflow (SF=1) -> +32767
+        mov     ax, 7FFFh
         js      short %%l_ok
-        mov     ax, 8000h               ; Negative overflow (SF=0) -> -32768
+        mov     ax, 8000h
 %%l_ok:
         mov     [es:di], ax
         pop     ax
         sub     bp, ax
         jno     short %%r_ok
-        mov     bp, 7FFFh               ; Positive overflow (SF=1) -> +32767
+        mov     bp, 7FFFh
         js      short %%r_ok
-        mov     bp, 8000h               ; Negative overflow (SF=0) -> -32768
+        mov     bp, 8000h
 %%r_ok:
         mov     [es:di + 2], bp
         add     di, 4
@@ -568,53 +598,37 @@ rwc_decode_mono_16:
 
 rwc_merge_side_4to1_16:
         mov     si, rwc_side_buf
-        mov     word [rwc_rem_samples], 256
 .m4_loop:
         lodsw
-        mov     bx, ax                  ; BX = s0
+        mov     bx, ax
         cmp     word [rwc_rem_samples], 1
         je      short .last_s
-        mov     dx, [si]                ; DX = s4
+        mov     dx, [si]
         jmp     short .interp
 .last_s:
-        mov     dx, bx                  ; s4 = s0 at boundary
+        mov     dx, bx
 .interp:
-        ; s2 = (s0 + s4) >> 1 (32-bit safe via sign extension to avoid overflow)
-        mov     ax, bx
-        cwd
-        mov     cx, dx
-        mov     ax, [si - 2]
-        cmp     word [rwc_rem_samples], 1
-        jne     short .has_next
-        mov     dx, ax
-        jmp     short .calc_s2
-.has_next:
-        mov     dx, [si]
-.calc_s2:
-        ; Exact signed average without 16-bit overflow: (a & b) + ((a ^ b) >> 1)
         mov     cx, bx
         and     cx, dx
         mov     ax, bx
         xor     ax, dx
         sar     ax, 1
-        add     cx, ax                  ; CX = s2 = (s0 + s4) >> 1
-        ; s1 = (s0 + s2) >> 1
+        add     cx, ax                  ; CX = s2
         mov     dx, bx
         and     dx, cx
         mov     ax, bx
         xor     ax, cx
         sar     ax, 1
         add     dx, ax                  ; DX = s1
-        push    cx                      ; Save s2
-        push    dx                      ; Save s1
-        MERGE_ONE_LR_16 bx              ; Step 0: s0
+        push    cx
+        push    dx
+        MERGE_ONE_LR_16 bx
         pop     dx
-        MERGE_ONE_LR_16 dx              ; Step 1: s1
+        MERGE_ONE_LR_16 dx
         pop     cx
         push    cx
-        MERGE_ONE_LR_16 cx              ; Step 2: s2
+        MERGE_ONE_LR_16 cx
         pop     cx
-        ; s3 = (s2 + s4) >> 1
         mov     dx, bx
         cmp     word [rwc_rem_samples], 1
         je      short .s4_eq
@@ -626,8 +640,7 @@ rwc_merge_side_4to1_16:
         xor     ax, dx
         sar     ax, 1
         add     bx, ax                  ; BX = s3
-        MERGE_ONE_LR_16 bx              ; Step 3: s3
+        MERGE_ONE_LR_16 bx
         dec     word [rwc_rem_samples]
         jnz     .m4_loop
         retn
-
